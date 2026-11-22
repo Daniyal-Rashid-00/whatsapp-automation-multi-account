@@ -41,6 +41,40 @@ class AIKeyPool:
     def _init_pool(self):
         self._gemini_index = 0
         self._rate_limited_until: Dict[str, float] = {}
+        self._cached_secrets: Dict[str, str] = {}
+        self._cached_slots: Dict[int, bool] = {}
+        self._cache_time: float = 0.0
+
+    def invalidate_cache(self):
+        """Invalidates in-memory key and slot cache so updates from Settings take effect immediately."""
+        with self._lock:
+            self._cached_secrets.clear()
+            self._cached_slots.clear()
+            self._cache_time = 0.0
+
+    def _get_cached_secret(self, ref: str) -> Optional[str]:
+        now = time.time()
+        with self._lock:
+            if now - self._cache_time > 30.0:
+                self._cached_secrets.clear()
+                self._cached_slots.clear()
+                self._cache_time = now
+            if ref not in self._cached_secrets:
+                val = retrieve_secret(ref)
+                self._cached_secrets[ref] = val.strip() if val else ""
+            return self._cached_secrets.get(ref) or None
+
+    def _is_slot_enabled(self, slot: int) -> bool:
+        now = time.time()
+        with self._lock:
+            if now - self._cache_time > 30.0:
+                self._cached_secrets.clear()
+                self._cached_slots.clear()
+                self._cache_time = now
+            if slot not in self._cached_slots:
+                enabled = get_setting(f"ai_slot_{slot}_enabled", "1") == "1"
+                self._cached_slots[slot] = enabled
+            return self._cached_slots.get(slot, True)
 
     def get_configured_keys(self) -> List[dict]:
         """
@@ -52,11 +86,11 @@ class AIKeyPool:
         for item in ALL_KEY_REFS:
             slot = item["slot"]
             ref = item["ref"]
-            key_val = retrieve_secret(ref)
+            key_val = self._get_cached_secret(ref)
             clean_k = key_val.strip() if key_val else ""
             masked = f"{clean_k[:6]}...{clean_k[-4:]}" if len(clean_k) > 10 else ("***" if clean_k else "Not Configured")
             is_limited = now < self._rate_limited_until.get(clean_k, 0.0) if clean_k else False
-            is_enabled = get_setting(f"ai_slot_{slot}_enabled", "1") == "1"
+            is_enabled = self._is_slot_enabled(slot)
             result.append({
                 "slot": slot,
                 "ref": ref,
@@ -75,9 +109,9 @@ class AIKeyPool:
         keys = []
         for item in ALL_KEY_REFS:
             slot = item["slot"]
-            if get_setting(f"ai_slot_{slot}_enabled", "1") != "1":
+            if not self._is_slot_enabled(slot):
                 continue
-            k = retrieve_secret(item["ref"])
+            k = self._get_cached_secret(item["ref"])
             if k and k.strip():
                 keys.append(k.strip())
         return keys
@@ -86,9 +120,9 @@ class AIKeyPool:
         """Returns non-empty, enabled Gemini keys from Slots 1, 2, 3."""
         keys = []
         for slot, ref in enumerate(GEMINI_KEY_REFS, start=1):
-            if get_setting(f"ai_slot_{slot}_enabled", "1") != "1":
+            if not self._is_slot_enabled(slot):
                 continue
-            k = retrieve_secret(ref)
+            k = self._get_cached_secret(ref)
             if k and k.strip():
                 keys.append(k.strip())
         return keys
@@ -111,9 +145,9 @@ class AIKeyPool:
 
     def get_openrouter_key(self) -> Optional[str]:
         """Returns Slot 4 OpenRouter key if enabled, configured, and not rate-limited."""
-        if get_setting("ai_slot_4_enabled", "1") != "1":
+        if not self._is_slot_enabled(4):
             return None
-        k = retrieve_secret(OPENROUTER_KEY_REF)
+        k = self._get_cached_secret(OPENROUTER_KEY_REF)
         if k and k.strip():
             clean_k = k.strip()
             if time.time() >= self._rate_limited_until.get(clean_k, 0.0):
@@ -122,9 +156,9 @@ class AIKeyPool:
 
     def get_groq_key(self) -> Optional[str]:
         """Returns Slot 5 Groq Cloud key if enabled, configured, and not rate-limited."""
-        if get_setting("ai_slot_5_enabled", "1") != "1":
+        if not self._is_slot_enabled(5):
             return None
-        k = retrieve_secret(GROQ_KEY_REF)
+        k = self._get_cached_secret(GROQ_KEY_REF)
         if k and k.strip():
             clean_k = k.strip()
             if time.time() >= self._rate_limited_until.get(clean_k, 0.0):

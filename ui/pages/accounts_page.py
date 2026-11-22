@@ -93,7 +93,7 @@ class AccountsPage(QWidget):
         self.table.setColumnWidth(3, 115)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(5, 265)
+        self.table.setColumnWidth(5, 345)
 
         self.table.verticalHeader().setDefaultSectionSize(48)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -115,6 +115,9 @@ class AccountsPage(QWidget):
         - Full rebuild only when account list structure changes
         - Fast text-only update for status/phone/diagnostics every 4s
         """
+        if not self.isVisible():
+            return
+
         accounts = db.get_all_accounts()
         session_names = [a["session_name"] for a in accounts]
 
@@ -243,6 +246,28 @@ class AccountsPage(QWidget):
             btn_open.clicked.connect(lambda _, s=session_name: self._start_session_action(s))
             act_layout.addWidget(btn_open)
 
+            btn_reload = QPushButton("Reload Tab")
+            btn_reload.setFixedSize(76, 28)
+            btn_reload.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_reload.setStyleSheet("""
+                QPushButton {
+                    background: #132E27;
+                    color: #6EE7B7;
+                    border: 1px solid #10B981;
+                    border-radius: 5px;
+                    font-size: 11px;
+                    font-weight: 700;
+                    padding: 0px;
+                }
+                QPushButton:hover {
+                    background: #047857;
+                    color: #FFFFFF;
+                }
+            """)
+            btn_reload.setToolTip("Reload WhatsApp Web tab to purge JS heap and free RAM without logging out")
+            btn_reload.clicked.connect(lambda _, s=session_name: self._reload_session_action(s))
+            act_layout.addWidget(btn_reload)
+
             btn_logout = QPushButton("Logout")
             btn_logout.setFixedSize(70, 28)
             btn_logout.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -341,6 +366,19 @@ class AccountsPage(QWidget):
             args=(session_name, force_new),
             daemon=True
         ).start()
+
+    def _reload_session_action(self, session_name: str):
+        """Reloads the active WhatsApp Web tab to purge JavaScript heap and reclaim RAM without logging out."""
+        def run_reload():
+            client = WAHAClient()
+            import asyncio
+            ok = asyncio.run(client.reload_session(session_name))
+            if ok:
+                logging.info(f"WhatsApp Web tab reloaded successfully for session [{session_name}].")
+            else:
+                logging.warning(f"Failed to reload WhatsApp Web tab for session [{session_name}].")
+
+        threading.Thread(target=run_reload, daemon=True).start()
 
     def _start_session_background(self, session_name: str, force_new: bool = False):
         try:

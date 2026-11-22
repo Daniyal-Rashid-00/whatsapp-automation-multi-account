@@ -59,6 +59,18 @@ class WAHAClient:
             logger.error(f"Failed to delete session {session} at {url}: {e}")
             return False
 
+    async def reload_session(self, session: str = "default") -> bool:
+        """Reloads the active WhatsApp Web browser tab to purge JS heap without logging out."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/sessions/reload"
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, json={"session": session}, headers=self._get_headers())
+                return resp.status_code == 200
+        except Exception as e:
+            logger.error(f"Failed to reload tab for session {session} at {url}: {e}")
+            return False
+
     async def send_text(self, chat_id: str, text: str, session: str = "default") -> bool:
         import asyncio
         base_url = self._get_base_url()

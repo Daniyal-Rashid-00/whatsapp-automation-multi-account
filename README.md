@@ -177,18 +177,30 @@ The codebase has undergone deep profiling and optimization to eliminate PC lag, 
 
 1. **Meta Anti-Bot CPU Loop Bypass**:
    Chromium launches with `--disable-blink-features=AutomationControlled` to suppress `navigator.webdriver`. This prevents Meta's internal anti-bot scripts from entering an infinite diagnostic spin-loop (which previously pegged CPU at 90–100%).
-2. **Windows Process Priority Governance**:
-   Node.js and all spawned Chromium instances run under `subprocess.BELOW_NORMAL_PRIORITY_CLASS` (priority level 6). Windows guarantees that foreground desktop apps, mouse movement, and user typing remain 100% fluid, while WhatsApp Web background socket events process with zero delay.
-3. **Single Message Listener on Engine**:
+2. **Foreground Priority & Bounded Concurrency**:
+   Node.js and headful Chromium instances run under standard detachment flags at normal priority to guarantee foreground typing/chatting responsiveness on 4-thread CPUs. Background durable queue processing is bounded to 2 concurrent workers to prevent CPU starvation.
+3. **Radeon R7 GPU Compositing Acceleration**:
+   Removed software rasterization flags (`--disable-gpu`, `--disable-accelerated-2d-canvas`, `--no-zygote`) so visible Chromium GUI windows offload window compositing, text rendering, and scrolling to the Radeon R7 GPU, eliminating CPU spikes during active chatting. Supports driver-safe fallback `WA_DISABLE_GPU_RASTER=1`.
+4. **12-Second Mechanical HDD Session Stagger**:
+   Auto-restoration of multiple WhatsApp sessions on 7200 RPM HDDs is sequentially staggered by 12 seconds in both `wa_web_engine/server.js` and `main.py`, eliminating disk head thrashing and frozen system startups.
+5. **Single Message Listener on Engine**:
    Removed duplicate `client.on('message')` listener in `wa_web_engine/server.js`, keeping only `client.on('message_create')` (which captures 100% of inbound and outbound messages). This eliminated double-handling and halved the event loop load.
-4. **In-Memory Archived Chats & Contact Name Caching**:
-   Replaced hot-path `await msg.getChat()` calls with an in-memory `archivedChats` Set initialized on startup. Contact push names are read directly from `msg.notifyName`, bypassing heavy Chrome DevTools Protocol (`CDP`) evaluates for 99% of messages.
-5. **Negative LID Caching**:
-   LIDs that cannot be resolved to phone numbers are cached as `UNRESOLVED` in `lidToPhoneCache`, preventing repeated Puppeteer evaluates on every turn of a conversation.
-6. **SQLite In-Memory PRAGMAs & Rules Caching**:
-   All database connections execute `PRAGMA synchronous = NORMAL;` and `PRAGMA cache_size = -8000;` (8MB memory cache). The queue processor caches rules in RAM with a 3-second TTL.
-7. **Clean Exit & Orphaned Process Elimination**:
-   `main.py` connects `app.aboutToQuit` to `WAHALauncher.stop_waha_engine()`. An improved WMI process filter terminates any orphaned Node/Chrome processes targeting `wa_web_engine` or `session-account` on exit.
+6. **In-Memory Archived Chats & Zero-CDP Contact Caching**:
+   Replaced hot-path `await msg.getChat()` calls with an in-memory `archivedChats` Set. Contact push names are read directly from `msg.notifyName` or `msg._data`, completely eliminating blocking Chrome DevTools Protocol (`CDP`) evaluates on the hot message path.
+7. **Negative LID Caching & FIFO Eviction**:
+   LIDs that cannot be resolved to phone numbers are cached as `UNRESOLVED` in `lidToPhoneCache` (capped at 5,000 entries with FIFO eviction), preventing repeated Puppeteer evaluates on every turn of a conversation.
+8. **Mid-Shift Tab Reloading (Free RAM)**:
+   Added `POST /api/sessions/reload` and a desktop UI **"Reload Tab"** button to allow clearing WhatsApp Web's internal in-page JavaScript heap during 6–8 hour shifts without logging out or closing the browser.
+9. **Confidence-Gated Structured JSON AI Output**:
+   AI prompt engine requests structured JSON with a Pakistani e-commerce few-shot grounding block in Roman Urdu. Enforces a strict code-level gate requiring `confidence >= 0.80` and `should_reply: true`, guaranteeing silence on parcel tracking, bargaining, or out-of-scope inquiries.
+10. **Groq Cloud Tier 2 Failover & Turn Sanitizer**:
+    Groq Cloud (`llama-3.3-70b-versatile`) is elevated to Tier 2 failover (sub-second latency) with `build_openai_messages` turn sanitization (dropping leading assistant turns and merging consecutive user turns) and connection-pooled `httpx.AsyncClient`.
+11. **Base64 Audio Pruning from SQLite**:
+    Queue status transitions to `done`, `ignored`, or `failed` automatically strip heavy `mediaData` base64 audio strings from SQLite `inbound_queue`, preventing multi-megabyte database bloating on mechanical HDDs.
+12. **SQLite In-Memory PRAGMAs & Rules Caching**:
+    All database connections execute `PRAGMA synchronous = NORMAL;` and `PRAGMA cache_size = -8000;` (8MB memory cache). The queue processor caches rules in RAM with a 3-second TTL.
+13. **Clean Exit & Orphaned Process Elimination**:
+    `main.py` connects `app.aboutToQuit` to `WAHALauncher.stop_waha_engine(port=port)`. An improved WMI process filter terminates any orphaned Node/Chrome processes targeting `*wa_web_engine*` or `*sessions*session-*` on exit.
 
 ---
 
@@ -220,7 +232,7 @@ All system data is stored in `nexus_automata.db` (SQLite WAL mode):
 
 ## 🧪 Testing & Quality Assurance
 
-The test suite contains **31 comprehensive unit and integration tests** covering all pipelines:
+The test suite contains **37 comprehensive unit and integration tests** covering all pipelines:
 
 ```powershell
 # Run the entire automated test suite
@@ -228,7 +240,8 @@ pytest -v
 ```
 
 ### Test Breakdown
-* `test_ai_settings_sync.py`: Verifies logical `or` unification of master and fallback AI switches, and Windows Below-Normal priority class flag presence.
+* `test_ai_settings_sync.py`: Verifies logical `or` unification of master and fallback AI switches, and Windows foreground process flags.
+* `test_audit_overhaul_phase1_to_5.py`: Verifies `List` typing import, confidence-gated JSON parsing, OpenAI turn sanitizer, LID fallback extraction, SQLite secret cleanup, and in-memory key pool caching.
 * `test_audit_optimizations.py`: Verifies account-specific rule targeting, session normalization, pre-filter accuracy, and stale record pruning.
 * `test_cannot_and_cooldown_fixes.py`: Verifies `CANNOT` rejection token sanitization, anti-repetition cooldown, and dual LID/@c.us tracking.
 * `test_chat_hotpath_optimizations.py`: Verifies per-connection SQLite memory PRAGMAs and in-memory rule caching under rapid calls.

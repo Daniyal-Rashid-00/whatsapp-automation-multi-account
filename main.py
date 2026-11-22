@@ -79,9 +79,9 @@ def kickstart_all_sessions():
         if not is_enabled or not phone:
             continue
 
-        # Stagger subsequent account startups by 6 seconds to eliminate disk I/O and CPU collision
+        # Stagger subsequent account startups by 12 seconds to eliminate disk I/O and CPU collision on 7200 RPM HDD
         if kickstarted_count > 0:
-            time.sleep(6.0)
+            time.sleep(12.0)
 
         try:
             resp = httpx.post(
@@ -105,8 +105,8 @@ def main():
     # 2. Start Webhook Gateway Server
     start_webhook_background_thread()
 
-    # 3. Start Durable Queue Consumer Loop (Event-Driven & Parallel)
-    processor = DurableQueueProcessor(max_concurrent_workers=4)
+    # 3. Start Durable Queue Consumer Loop (Event-Driven & Parallel, tuned for 4C/4T CPU)
+    processor = DurableQueueProcessor(max_concurrent_workers=2)
     set_message_enqueued_callback(processor.notify_new_message)
     start_queue_worker_thread(processor)
 
@@ -119,7 +119,16 @@ def main():
     # 6. Launch PyQt6 Desktop Application
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.aboutToQuit.connect(lambda: WAHALauncher.stop_waha_engine())
+
+    def _on_app_exit():
+        try:
+            w_url = get_setting("waha_url", "http://localhost:3000")
+            port = int(w_url.rstrip("/").split(":")[-1])
+        except Exception:
+            port = 3000
+        WAHALauncher.stop_waha_engine(port=port)
+
+    app.aboutToQuit.connect(_on_app_exit)
 
     window = MainWindow(queue_processor=processor)
     window.show()

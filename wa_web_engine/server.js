@@ -27,6 +27,16 @@ process.on('unhandledRejection', (reason) => {
 const sessionsMap = new Map();
 const lidToPhoneCache = new Map();
 
+function setLidCache(cleanLid, val) {
+  if (lidToPhoneCache.size >= 5000) {
+    const firstKey = lidToPhoneCache.keys().next().value;
+    if (firstKey !== undefined) {
+      lidToPhoneCache.delete(firstKey);
+    }
+  }
+  lidToPhoneCache.set(cleanLid, val);
+}
+
 async function sendWebhookPayload(eventData) {
   try {
     const data = JSON.stringify(eventData);
@@ -96,7 +106,7 @@ async function resolveLidToPhone(sessionClient, lidJid) {
       if (res && res[0] && res[0].pn) {
         const pnDigits = res[0].pn.split('@')[0].replace(/[^0-9]/g, '');
         if (pnDigits && pnDigits !== lidDigits) {
-          lidToPhoneCache.set(cleanLid, pnDigits);
+          setLidCache(cleanLid, pnDigits);
           return pnDigits;
         }
       }
@@ -132,14 +142,14 @@ async function resolveLidToPhone(sessionClient, lidJid) {
       }, cleanLid);
 
       if (pnDigits && pnDigits !== lidDigits) {
-        lidToPhoneCache.set(cleanLid, pnDigits);
+        setLidCache(cleanLid, pnDigits);
         return pnDigits;
       }
     } catch (e) {}
   }
 
   // Negative cache to prevent hammering Puppeteer evaluate on every subsequent message from this LID
-  lidToPhoneCache.set(cleanLid, 'UNRESOLVED');
+  setLidCache(cleanLid, 'UNRESOLVED');
   return null;
 }
 
@@ -248,10 +258,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           '--no-sandbox',
           '--disable-setuid-sandbox',
           '--disable-dev-shm-usage',
-          '--disable-accelerated-2d-canvas',
           '--no-first-run',
-          '--no-zygote',
-          '--disable-gpu',
           '--disable-blink-features=AutomationControlled',
           '--disable-background-networking',
           '--disable-component-update',
@@ -268,17 +275,15 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           '--disable-session-crashed-bubble',
           '--hide-crash-restore-bubble',
           '--no-default-browser-check',
-          '--js-flags=--max-old-space-size=2048',
-          '--disk-cache-size=209715200',
-          '--media-cache-size=104857600',
+          '--js-flags=--max-old-space-size=640',
+          '--disk-cache-size=104857600',
+          '--media-cache-size=52428800',
           '--disable-extensions',
           '--disable-sync',
           '--disable-default-apps',
           '--disable-translate',
-          '--disable-smooth-scrolling',
-          '--disable-composited-antialiasing',
-          '--disable-features=TranslateUI,BlinkGenPropertyTrees',
-          '--metrics-recording-only'
+          '--metrics-recording-only',
+          ...(process.env.WA_DISABLE_GPU_RASTER === '1' ? ['--disable-gpu-rasterization'] : [])
         ]
       }
     });
@@ -394,6 +399,10 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
     client.on('disconnected', (reason) => {
       if (sessionObj.client !== client) return;
       console.warn(`⚠️ [${sessionName}] WhatsApp disconnected:`, reason);
+      if (sessionObj.dedupeInterval) {
+        clearInterval(sessionObj.dedupeInterval);
+        sessionObj.dedupeInterval = null;
+      }
       sessionObj.status = 'STOPPED';
       sessionObj.qr = null;
       sessionObj.error = String(reason);
@@ -415,8 +424,12 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
     });
 
     // Message Deduplication cache to prevent duplicate webhooks
+    if (sessionObj.dedupeInterval) {
+      clearInterval(sessionObj.dedupeInterval);
+      sessionObj.dedupeInterval = null;
+    }
     const processedMsgIds = new Set();
-    setInterval(() => {
+    sessionObj.dedupeInterval = setInterval(() => {
       if (processedMsgIds.size > 2000) {
         processedMsgIds.clear();
       }
@@ -643,33 +656,20 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           // Inbound customer message (saved contacts, @lid, @c.us, active chats)
           const senderIdOnly = fromJid.split('@')[0];
           // Use in-memory pushname directly from message model to avoid heavy CDP evaluate
-          let pushName = msg.notifyName || (msg._data && (msg._data.notifyName || msg._data.verifiedName)) || senderIdOnly;
+          let pushName = msg.notifyName || (msg._data && (msg._data.notifyName || msg._data.verifiedName));
           let realPhoneNumber = null;
 
           if (fromJid.endsWith('@lid')) {
             realPhoneNumber = await resolveLidToPhone(sessionObj.client, fromJid);
-            if (!pushName || pushName === senderIdOnly) {
-              try {
-                const contact = await msg.getContact();
-                if (contact && (contact.pushname || contact.name || contact.verifiedName)) {
-                  pushName = contact.pushname || contact.name || contact.verifiedName;
-                }
-              } catch (e) {}
-            }
           } else {
             // For standard @c.us, senderPhone is directly the user digits of JID (0ms, 0 CDP calls)
             realPhoneNumber = senderIdOnly;
-            if (!pushName || pushName === senderIdOnly) {
-              try {
-                const contact = await msg.getContact();
-                if (contact && (contact.pushname || contact.name || contact.verifiedName)) {
-                  pushName = contact.pushname || contact.name || contact.verifiedName;
-                }
-              } catch (e) {}
-            }
           }
 
           const senderPhone = realPhoneNumber || senderIdOnly;
+          if (!pushName || pushName === senderIdOnly) {
+            pushName = senderPhone;
+          }
           const displayBody = body || (isVoice ? '🎤 [Voice Note]' : '');
           console.log(`📩 [${sessionName}] Inbound message from ${pushName} (${fromJid}${realPhoneNumber ? ` -> ${realPhoneNumber}` : ''}): "${displayBody.slice(0, 80)}" (isVoice: ${isVoice})`);
           sendWebhookPayload({
@@ -861,8 +861,14 @@ app.post('/api/sessions/repair', async (req, res) => {
   const sessionName = req.body.session || 'default';
   try {
     const sessionObj = sessionsMap.get(sessionName);
-    if (sessionObj && sessionObj.client) {
-      try { await sessionObj.client.destroy(); } catch (e) {}
+    if (sessionObj) {
+      if (sessionObj.dedupeInterval) {
+        clearInterval(sessionObj.dedupeInterval);
+        sessionObj.dedupeInterval = null;
+      }
+      if (sessionObj.client) {
+        try { await sessionObj.client.destroy(); } catch (e) {}
+      }
       sessionsMap.delete(sessionName);
     }
     const newSessionObj = await startWWebSession(sessionName, false);
@@ -872,13 +878,35 @@ app.post('/api/sessions/repair', async (req, res) => {
   }
 });
 
+app.post('/api/sessions/reload', async (req, res) => {
+  const sessionName = req.body.session || 'default';
+  const sessionObj = sessionsMap.get(sessionName);
+  if (!sessionObj || !sessionObj.client || !sessionObj.client.pupPage) {
+    return res.status(404).json({ success: false, error: 'Session page not active' });
+  }
+  try {
+    console.log(`♻️ Reloading WhatsApp Web tab for session [${sessionName}] to free in-page JS heap...`);
+    await sessionObj.client.pupPage.reload({ waitUntil: 'domcontentloaded' });
+    return res.json({ success: true, message: `Tab reloaded for [${sessionName}]`, session: sessionName });
+  } catch (err) {
+    console.error(`Failed to reload tab for [${sessionName}]:`, err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post('/api/sessions/logout', async (req, res) => {
   const sessionName = req.body.session || 'default';
   const sessionObj = sessionsMap.get(sessionName);
 
-  if (sessionObj && sessionObj.client) {
-    try { await sessionObj.client.logout(); } catch (e) {}
-    try { await sessionObj.client.destroy(); } catch (e) {}
+  if (sessionObj) {
+    if (sessionObj.dedupeInterval) {
+      clearInterval(sessionObj.dedupeInterval);
+      sessionObj.dedupeInterval = null;
+    }
+    if (sessionObj.client) {
+      try { await sessionObj.client.logout(); } catch (e) {}
+      try { await sessionObj.client.destroy(); } catch (e) {}
+    }
   }
 
   const sessionDataDir = path.join(__dirname, 'sessions', `session-${sessionName}`);
@@ -905,8 +933,14 @@ app.delete('/api/sessions/:session', async (req, res) => {
   const sessionName = req.params.session;
   const sessionObj = sessionsMap.get(sessionName);
 
-  if (sessionObj && sessionObj.client) {
-    try { await sessionObj.client.destroy(); } catch (e) {}
+  if (sessionObj) {
+    if (sessionObj.dedupeInterval) {
+      clearInterval(sessionObj.dedupeInterval);
+      sessionObj.dedupeInterval = null;
+    }
+    if (sessionObj.client) {
+      try { await sessionObj.client.destroy(); } catch (e) {}
+    }
   }
 
   const sessionDataDir = path.join(__dirname, 'sessions', `session-${sessionName}`);
@@ -1538,11 +1572,17 @@ app.post('/api/shutdown', async (req, res) => {
   res.json({ status: 'SHUTTING_DOWN' });
   setTimeout(async () => {
     for (const [sName, sessionObj] of sessionsMap.entries()) {
-      if (sessionObj && sessionObj.client) {
-        try {
-          console.log(`Closing browser for [${sName}]...`);
-          await sessionObj.client.destroy();
-        } catch (e) {}
+      if (sessionObj) {
+        if (sessionObj.dedupeInterval) {
+          clearInterval(sessionObj.dedupeInterval);
+          sessionObj.dedupeInterval = null;
+        }
+        if (sessionObj.client) {
+          try {
+            console.log(`Closing browser for [${sName}]...`);
+            await sessionObj.client.destroy();
+          } catch (e) {}
+        }
       }
     }
     process.exit(0);
@@ -1550,19 +1590,23 @@ app.post('/api/shutdown', async (req, res) => {
 });
 
 // Start Express Server & Auto-Restore All Saved Sessions
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://localhost:${PORT}`);
   const sessionsDir = path.join(__dirname, 'sessions');
   if (fs.existsSync(sessionsDir)) {
     const folders = fs.readdirSync(sessionsDir);
-    for (const folder of folders) {
-      if (folder.startsWith('session-')) {
-        const sessionName = folder.replace('session-', '');
-        console.log(`🔄 Auto-starting saved WhatsApp Web session: [${sessionName}]...`);
-        startWWebSession(sessionName, false).catch(err => {
-          console.error(`Failed to start session [${sessionName}]:`, err);
-        });
+    const sessionFolders = folders.filter(f => f.startsWith('session-'));
+    for (let i = 0; i < sessionFolders.length; i++) {
+      const folder = sessionFolders[i];
+      const sessionName = folder.replace('session-', '');
+      if (i > 0) {
+        console.log(`⏳ Staggering next session startup by 12s to protect 7200 RPM HDD...`);
+        await new Promise(r => setTimeout(r, 12000));
       }
+      console.log(`🔄 Auto-starting saved WhatsApp Web session: [${sessionName}]...`);
+      startWWebSession(sessionName, false).catch(err => {
+        console.error(`Failed to start session [${sessionName}]:`, err);
+      });
     }
   }
 });

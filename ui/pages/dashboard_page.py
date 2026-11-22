@@ -38,6 +38,7 @@ class MetricCard(QFrame):
 class DashboardPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._last_table_fingerprint = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -148,6 +149,11 @@ class DashboardPage(QWidget):
         rows = cursor.fetchall()
         conn.close()
 
+        current_fingerprint = tuple((r['message_id'], r['status']) for r in rows)
+        if current_fingerprint == self._last_table_fingerprint and self.table.rowCount() == len(rows):
+            return
+        self._last_table_fingerprint = current_fingerprint
+
         self.table.setRowCount(len(rows))
         for r_idx, r in enumerate(rows):
             msg_id = r['message_id'][:16] + "..."
@@ -230,6 +236,7 @@ class DashboardPage(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
+            self._last_table_fingerprint = None
             db.clear_activity_logs()
             self.refresh_metrics()
             QMessageBox.information(self, "Log Cleared", "Inbound activity logs have been cleared successfully.")

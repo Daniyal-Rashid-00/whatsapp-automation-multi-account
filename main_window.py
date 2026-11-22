@@ -82,9 +82,9 @@ class MainWindow(QMainWindow):
         # Connect Rule Studio Signals
         self._connect_rule_signals()
 
-        # Live timer to refresh metrics and active activity log smoothly
+        # Live timer to refresh metrics and active activity log smoothly (4s poll to prevent HDD thrashing)
         self.timer = QTimer(self)
-        self.timer.setInterval(2500)
+        self.timer.setInterval(4000)
         self.timer.timeout.connect(self._refresh_live_metrics)
         self.timer.start()
 
@@ -109,9 +109,6 @@ class MainWindow(QMainWindow):
         # Update DB account status
         db.update_account_status(session_name, status, phone_number=phone, last_error=error)
         self.page_accounts.refresh_accounts_matrix()
-
-        if status.upper() == "WORKING":
-            threading.Thread(target=db.backup_session_keys, args=(session_name,), daemon=True).start()
 
     def _connect_rule_signals(self):
         editor = self.page_rules.rule_editor

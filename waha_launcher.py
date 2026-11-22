@@ -23,7 +23,7 @@ class WAHALauncher:
             try:
                 cmd = (
                     "Get-CimInstance Win32_Process | "
-                    "Where-Object { ($_.Name -like 'chrome*' -or $_.Name -like 'node*') -and ($_.CommandLine -like '*wa_web_engine*' -or $_.CommandLine -like '*session-account*') } | "
+                    "Where-Object { ($_.Name -like 'chrome*' -or $_.Name -like 'node*') -and ($_.CommandLine -like '*wa_web_engine*' -or $_.CommandLine -like '*sessions*session-*') } | "
                     "Stop-Process -Force -ErrorAction SilentlyContinue"
                 )
                 subprocess.run(
@@ -86,12 +86,11 @@ class WAHALauncher:
             env["PORT"] = str(port)
             node_bin = shutil.which("node.exe") or shutil.which("node") or "node"
 
-            # Launch process with Windows detachment flags and Below Normal priority
-            # to guarantee user desktop and other applications never lag during heavy WhatsApp Web socket/crypto sync
+            # Launch process with Windows detachment flags at normal priority
+            # to guarantee visible Chromium GUI windows remain responsive during live chatting
             creation_flags = 0
             if os.name == 'nt':
-                below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
-                creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | below_normal
+                creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
 
             subprocess.Popen(
                 [node_bin, "server.js"],

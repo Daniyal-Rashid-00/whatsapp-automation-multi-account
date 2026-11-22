@@ -203,6 +203,10 @@ class DurableQueueProcessor:
             return
 
         if chat_id not in self._chat_locks:
+            if len(self._chat_locks) > 500:
+                unlocked_keys = [k for k, lk in self._chat_locks.items() if not lk.locked() and k != chat_id]
+                for k in unlocked_keys:
+                    self._chat_locks.pop(k, None)
             self._chat_locks[chat_id] = asyncio.Lock()
         chat_lock = self._chat_locks[chat_id]
 
@@ -394,8 +398,7 @@ class DurableQueueProcessor:
                     if chat_id.endswith("@lid"):
                         resolved_phone = get_phone_for_lid(chat_id) or ""
                         if not resolved_phone and payload_dict:
-                            p = payload_dict.get("payload", {})
-                            rp = p.get("realPhone") or p.get("phone") or ""
+                            rp = payload_dict.get("realPhone") or payload_dict.get("phone") or ""
                             clean_rp = "".join(ch for ch in str(rp) if ch.isdigit())
                             lid_digits = "".join(ch for ch in str(chat_id).split("@")[0] if ch.isdigit())
                             if clean_rp and clean_rp != lid_digits:

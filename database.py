@@ -523,6 +523,13 @@ def set_setting(key: str, val: str):
     conn.commit()
     conn.close()
 
+def delete_setting(key: str):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM system_settings WHERE setting_key = ?;", (key,))
+    conn.commit()
+    conn.close()
+
 def get_all_settings() -> Dict[str, str]:
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -576,6 +583,29 @@ def fetch_pending_messages(limit: int = 10) -> List[Dict[str, Any]]:
 def update_queue_status(message_id: str, status: str):
     conn = get_db_connection()
     cursor = conn.cursor()
+    if status in ("done", "ignored", "failed"):
+        # Strip heavy base64 mediaData from raw_payload to prevent SQLite bloating on 7200 RPM HDD
+        try:
+            cursor.execute("SELECT raw_payload FROM inbound_queue WHERE message_id = ?;", (message_id,))
+            row = cursor.fetchone()
+            if row and row['raw_payload'] and '"mediaData"' in row['raw_payload']:
+                import json
+                pdata = json.loads(row['raw_payload'])
+                payload = pdata.get('payload', {})
+                if 'mediaData' in payload:
+                    payload['mediaData'] = None
+                    pdata['payload'] = payload
+                    cleaned_payload = json.dumps(pdata)
+                    cursor.execute(
+                        "UPDATE inbound_queue SET status = ?, processed_at = CURRENT_TIMESTAMP, raw_payload = ? WHERE message_id = ?;",
+                        (status, cleaned_payload, message_id)
+                    )
+                    conn.commit()
+                    conn.close()
+                    return
+        except Exception:
+            pass
+
     cursor.execute(
         "UPDATE inbound_queue SET status = ?, processed_at = CURRENT_TIMESTAMP WHERE message_id = ?;",
         (status, message_id)

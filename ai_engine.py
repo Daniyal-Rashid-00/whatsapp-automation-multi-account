@@ -3,7 +3,8 @@ import logging
 import httpx
 import base64
 import re
-from typing import Optional, Dict, Any, Tuple
+import json
+from typing import Optional, Dict, Any, Tuple, List
 from database import get_setting, get_all_rules
 from rule_engine import is_session_target_match
 from vault import retrieve_secret
@@ -11,6 +12,18 @@ from vault import retrieve_secret
 from ai_key_pool import key_pool
 
 DEFAULT_FALLBACK_REPLY = ""
+
+_HTTPX_CLIENT: Optional[httpx.AsyncClient] = None
+
+def get_shared_async_client() -> httpx.AsyncClient:
+    """Returns pooled shared httpx.AsyncClient to eliminate TCP/TLS handshake latency."""
+    global _HTTPX_CLIENT
+    if _HTTPX_CLIENT is None or _HTTPX_CLIENT.is_closed:
+        _HTTPX_CLIENT = httpx.AsyncClient(
+            timeout=20.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20)
+        )
+    return _HTTPX_CLIENT
 
 # Default system context used only when user has NOT configured one in the AI Settings page.
 _DEFAULT_SYSTEM_CONTEXT = (
@@ -86,7 +99,6 @@ def sanitize_ai_reply(reply: str) -> str:
         "we can use the pre-",
         "we must not invent",
         "also we must not",
-        "also \"few days\"",
         "the customer says it",
         "the customer says they",
         "they expected",
@@ -94,8 +106,7 @@ def sanitize_ai_reply(reply: str) -> str:
         "with answer:",
         "with answer: \"",
         # Referencing rule names or rule contents verbatim
-        "few days\" with answer",
-        "\"few days ma aya ga\"",
+        "pre-configured answer:",
         "topic / product:",
         "keyword_payload",
         "response_message",
@@ -194,12 +205,52 @@ def sanitize_ai_reply(reply: str) -> str:
 
 
 
+def parse_ai_structured_response(raw_text: str) -> Tuple[bool, float, str]:
+    """
+    Parses LLM response which could be JSON:
+      {"should_reply": true/false, "confidence": 0.0-1.0, "reply": "..."}
+    or plain text (backward compatibility fallback).
+    Returns (should_reply: bool, confidence: float, clean_reply: str).
+    Only returns should_reply=True if confidence >= 0.80 and sanitized reply is non-empty.
+    """
+    if not raw_text or not raw_text.strip():
+        return False, 0.0, ""
+
+    text = raw_text.strip()
+    # Strip markdown code blocks if wrapped: ```json ... ```
+    if "```" in text:
+        match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+        if match:
+            text = match.group(1).strip()
+        else:
+            text = re.sub(r"```[a-zA-Z]*", "", text).replace("```", "").strip()
+
+    # Try JSON parsing
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            data = json.loads(text)
+            should_reply = bool(data.get("should_reply", False))
+            confidence = float(data.get("confidence", 0.0))
+            reply = str(data.get("reply", "") or "")
+            clean = sanitize_ai_reply(reply)
+            if should_reply and confidence >= 0.80 and clean:
+                return True, confidence, clean
+            return False, confidence, ""
+        except Exception:
+            pass
+
+    # Fallback to plain text parsing for non-JSON outputs or legacy models
+    clean = sanitize_ai_reply(raw_text)
+    if clean:
+        return True, 1.0, clean
+    return False, 0.0, ""
+
+
 def build_llm_request(rules_context: str, context_box_text: str, sender_id: str, source_hint, inbound_body: str, model_id: str) -> dict:
     """
     Builds the LLM request payload.
-    The AI is grounded to the Pre-configured Answers and Knowledge Base.
-    Matches semantic customer intent in Roman Urdu or English.
-    If the customer message is completely unrelated to any known topic, outputs CANNOT_ANSWER.
+    The AI is grounded to the Pre-configured Answers and Knowledge Base with Few-Shot examples.
+    Requests structured JSON output {"should_reply": bool, "confidence": float, "reply": str}.
     """
     base_system = context_box_text.strip() if context_box_text and context_box_text.strip() else _DEFAULT_SYSTEM_CONTEXT
 
@@ -208,11 +259,34 @@ def build_llm_request(rules_context: str, context_box_text: str, sender_id: str,
         "=== OPERATING GUIDELINES ===\n"
         "1. SEMANTIC INTENT MATCHING: Customers will ask questions in Roman Urdu (e.g. 'ha?', 'milega?', 'price kya ha?', 'customize shirt ha?'), Urdu, or English with typos or natural phrasing. If their message refers to any Topic / Product in the list below, provide that product's pre-configured details and price.\n"
         "2. NATURAL & POLITE: Reply politely in Roman Urdu matching the customer's language. Keep replies short (1-2 sentences max). Do NOT use bold (*bold*), italic (_italic_), or emojis. Make replies sound natural like a real human assistant, not a robotic AI.\n"
-        "3. ACCURACY & GROUNDING: Use ONLY the information, pricing, and policies from the list below. Do not invent new prices or make up fake products.\n"
-        "4. UNKNOWN TOPICS & ORDER TRACKING SILENCE: If the customer message is about parcel tracking, existing order status ('parcel kidr tak puhncha?', 'kahan hai parcel', 'tcs office aa gaya?', 'dispatch hua?', 'ab kal jaye ya phr kuch din tak?'), complaints, address details, or ANY question you are not 100% sure about, respond with ONLY the exact single word: CANNOT_ANSWER. Never output 'CANNOT', and never output meta-commentary. You do NOT have tracking data. Let human handle it. Never guess or invent dates. Never output your internal thinking.\n"
-        "5. CRITICAL — NO REASONING OUTPUT: You MUST output ONLY the final reply to send to the customer. NEVER output your thought process, analysis, guidelines references, rule names, or any meta-commentary. Output ONLY the actual message text.\n"
-        "6. HARD POLICY CONSTRAINTS (NEVER OVERRIDE): Delivery time is ALWAYS 3 to 5 days. If customer asks for delivery tomorrow or in 1-2 days, state firmly: 'Delivery 3 se 5 din lagti hai, is se jaldi possible nahi.' Never say yes, ok, or agree to faster delivery or price reductions.\n"
-        "7. ANTI-REPETITION & CONVERSATIONAL CONTEXT: Carefully read the previous turns in the conversation. If you already gave the customer an answer (e.g. price or delivery time) in recent messages and they repeat the question or ask for a compromise, acknowledge politely and briefly without repeating identical sentences verbatim, or return CANNOT_ANSWER if they keep looping.\n\n"
+        "3. ACCURACY & GROUNDING: Use ONLY the information, pricing, and policies from the list below. Do not invent new prices, products, or fake commitments.\n"
+        "4. UNKNOWN TOPICS & ORDER TRACKING SILENCE: If the customer message is about parcel tracking, existing order status ('parcel kidr tak puhncha?', 'kahan hai parcel', 'tcs office aa gaya?', 'dispatch hua?'), complaints, address details, or ANY question you are not 100% sure about, respond with confidence 0.0 and should_reply false (or exact CANNOT_ANSWER). You do NOT have tracking data. Let human handle it. Never guess dates.\n"
+        "5. CRITICAL — NO REASONING OUTPUT: You MUST output ONLY the JSON object. NEVER output your thought process, analysis, guidelines references, rule names, or any meta-commentary.\n"
+        "6. HARD POLICY CONSTRAINTS (NEVER OVERRIDE): Strictly adhere to the pre-configured products, pricing, delivery times, and policies provided below. Never offer unauthorized discounts or compromise on pre-set terms.\n"
+        "7. ANTI-REPETITION & CONVERSATIONAL CONTEXT: Carefully read previous turns in the conversation. If you already gave the customer an answer in recent messages and they repeat the question or ask for a compromise, acknowledge politely and briefly without repeating identical sentences verbatim, or set should_reply false if they keep looping.\n\n"
+        "=== FEW-SHOT GROUNDING EXAMPLES ===\n"
+        "Example 1 (Product Match):\n"
+        "Customer: 'Watch box par pic print ho jaye gi?'\n"
+        "Output: {\"should_reply\": true, \"confidence\": 0.98, \"reply\": \"G bilkul, watch box par picture print ho jaye gi.\"}\n\n"
+        "Example 2 (Pricing Inquiry):\n"
+        "Customer: 'LED frame price aur delivery charges kitne hain?'\n"
+        "Output: {\"should_reply\": true, \"confidence\": 0.95, \"reply\": \"LED frame 2200 ka hai aur flat 200 delivery charges hain.\"}\n\n"
+        "Example 3 (Tracking Inquiry - Out of Scope):\n"
+        "Customer: 'Mera parcel TCS office pohncha hai ya nahi?'\n"
+        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
+        "Example 4 (Bargaining - Out of Scope):\n"
+        "Customer: '500 kam kar do bhai please'\n"
+        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
+        "Example 5 (Damaged Goods / Complaint - Out of Scope):\n"
+        "Customer: 'Parcel toota hua mila hai, return karna hai'\n"
+        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
+        "Example 6 (Address Submission - Out of Scope):\n"
+        "Customer: 'House 14 street 2 near bilal masjid lahore 03001234567'\n"
+        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
+        "=== OUTPUT FORMAT ===\n"
+        "Respond with ONLY a valid single-line JSON object:\n"
+        "{\"should_reply\": true|false, \"confidence\": 0.0-1.0, \"reply\": \"...\"}\n"
+        "If should_reply is false, reply MUST be empty string \"\".\n\n"
         "=== [PRE-CONFIGURED PRODUCTS & ANSWERS] ===\n"
         f"{rules_context}"
     )
@@ -228,7 +302,7 @@ def build_llm_request(rules_context: str, context_box_text: str, sender_id: str,
             {"role": "user", "content": f"{metadata_note}\n\nCustomer message: \"{inbound_body}\""}
         ],
         "generation_config": {
-            "max_output_tokens": 350,
+            "max_output_tokens": 600,
             "temperature": 0.35
         }
     }
@@ -331,6 +405,58 @@ def build_gemini_contents(conversation_history: Optional[List[Dict[str, str]]], 
 
     return normalized_turns
 
+def build_openai_messages(
+    system_instruction: str,
+    conversation_history: Optional[List[Dict[str, str]]],
+    current_user_content: str
+) -> List[Dict[str, str]]:
+    """
+    Constructs OpenAI/Groq/OpenRouter compatible messages array:
+      1. Prepend system instruction turn if provided.
+      2. First non-system turn must be 'user' (drops leading 'assistant' turns).
+      3. Consecutive turns with identical roles are merged into one turn.
+      4. Ends with 'user' turn containing current_user_content.
+    """
+    messages = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+
+    raw_turns = []
+    if conversation_history:
+        for turn in conversation_history:
+            content = (turn.get("content") or "").strip()
+            if not content:
+                continue
+            role = "assistant" if turn.get("role") == "assistant" else "user"
+            raw_turns.append({"role": role, "content": content})
+
+    raw_turns.append({"role": "user", "content": current_user_content})
+
+    start_idx = 0
+    while start_idx < len(raw_turns) and raw_turns[start_idx]["role"] != "user":
+        start_idx += 1
+
+    valid_turns = raw_turns[start_idx:]
+    if not valid_turns:
+        messages.append({"role": "user", "content": current_user_content})
+        return messages
+
+    merged_turns = []
+    for turn in valid_turns:
+        if not merged_turns:
+            merged_turns.append(turn)
+        elif merged_turns[-1]["role"] == turn["role"]:
+            merged_turns[-1]["content"] += "\n" + turn["content"]
+        else:
+            merged_turns.append(turn)
+
+    if merged_turns[-1]["role"] != "user":
+        merged_turns.append({"role": "user", "content": current_user_content})
+
+    messages.extend(merged_turns)
+    return messages
+
+
 async def generate_ai_response(
     sender_id: str,
     inbound_body: str,
@@ -343,13 +469,14 @@ async def generate_ai_response(
     """
     Generates AI response using a 3-Tier Multi-Provider Cascade:
       Tier 1: Google Gemini (3 Slots, Round-Robin)
-      Tier 2: OpenRouter Failover (Slot 4 - Llama 3.3 70B / DeepSeek)
-      Tier 3: Groq Cloud Failover (Slot 5 - Llama 3.3 70B Versatile)
+      Tier 2: Groq Cloud Failover (Slot 5 - Llama 3.3 70B Versatile, sub-second latency)
+      Tier 3: OpenRouter Failover (Slot 4 - Failover LLM)
     For voice notes: automatically uses Groq Whisper Large V3 (0.3s transcription) with Gemini multimodal fallback.
     conversation_history: Optional list of prior turns [{"role": "user"|"assistant", "content": "..."}]
                           injected into all provider requests for contextual awareness.
     """
-    _BEST_FREE_GEMINI_MODEL = "gemini-3.5-flash-lite"
+    configured_gemini_model = get_setting("ai_model_name", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    audio_fallback_model = get_setting("ai_audio_fallback_model", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
 
     # Check if voice auto-reply is enabled in settings
     voice_enabled = get_setting("ai_voice_enabled", "1") == "1"
@@ -382,7 +509,7 @@ async def generate_ai_response(
     # =========================================================================
     gemini_keys = key_pool.get_gemini_keys()
     if gemini_keys:
-        active_gemini_model = "gemini-3.5-flash" if audio_base64 else _BEST_FREE_GEMINI_MODEL
+        active_gemini_model = audio_fallback_model if audio_base64 else configured_gemini_model
         req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, active_gemini_model)
 
         user_parts = []
@@ -406,7 +533,8 @@ async def generate_ai_response(
                 "=== VOICE NOTE OPERATING INSTRUCTIONS ===\n"
                 "1. Understand the customer's spoken words in Urdu, Punjabi, Roman Urdu, or English.\n"
                 "2. Answer their questions directly, politely, and realistically in concise Roman Urdu.\n"
-                "3. Keep the reply short and natural like a real human support assistant.\n\n"
+                "3. Keep the reply short and natural like a real human support assistant.\n"
+                "4. If tracking, parcel status, complaints, or unrelated question, respond with confidence 0.0 and should_reply false.\n\n"
                 "=== [PRE-CONFIGURED PRODUCTS & ANSWERS] ===\n"
                 f"{rules_context}"
             )
@@ -415,9 +543,13 @@ async def generate_ai_response(
             sys_text = req_payload["system_instruction"]
 
         gen_config = dict(req_payload["generation_config"])
-        if audio_base64:
+        # For Gemini 3.5 / 3.6+ models, remove deprecated temperature parameter
+        if "gemini-3.5" in active_gemini_model.lower() or "gemini-3.6" in active_gemini_model.lower():
+            gen_config.pop("temperature", None)
+            gen_config["max_output_tokens"] = 600
+        elif audio_base64:
             gen_config["temperature"] = 0.4
-            gen_config["max_output_tokens"] = 350
+            gen_config["max_output_tokens"] = 600
 
         # Build Gemini contents array — strictly adhering to alternating user/model schema
         # History is skipped for raw audio fallback to keep multimodal binary payload clean.
@@ -441,67 +573,111 @@ async def generate_ai_response(
             req_timeout = 25.0 if audio_base64 else 12.0
 
             try:
-                async with httpx.AsyncClient(timeout=req_timeout) as client:
-                    resp = await client.post(url, json=gemini_body, headers={"Content-Type": "application/json"})
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            for cand in candidates:
-                                finish_reason = cand.get("finishReason", "")
-                                parts = cand.get("content", {}).get("parts", [])
-                                if not parts and finish_reason in ("STOP", "SAFETY", "BLOCKLIST"):
-                                    logging.info(f"Gemini returned empty stop ({finish_reason}). Silently ignoring message from {sender_id}.")
+                client = get_shared_async_client()
+                resp = await client.post(url, json=gemini_body, headers={"Content-Type": "application/json"}, timeout=req_timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates", [])
+                    if candidates:
+                        for cand in candidates:
+                            finish_reason = cand.get("finishReason", "")
+                            parts = cand.get("content", {}).get("parts", [])
+                            if not parts and finish_reason in ("STOP", "SAFETY", "BLOCKLIST"):
+                                logging.info(f"Gemini returned empty stop ({finish_reason}). Silently ignoring message from {sender_id}.")
+                                return DEFAULT_FALLBACK_REPLY
+                            for p in parts:
+                                raw_reply = p.get("text", "")
+                                should_reply, confidence, clean_reply = parse_ai_structured_response(raw_reply)
+                                if should_reply and clean_reply:
+                                    logging.info(f"✅ Reply successfully generated by Tier 1 (Gemini {active_gemini_model}, confidence: {confidence:.2f})!")
+                                    return clean_reply
+                                elif not should_reply and raw_reply.strip():
+                                    logging.info(f"AI returned silence / low confidence / ignore ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
                                     return DEFAULT_FALLBACK_REPLY
-                                for p in parts:
-                                    raw_reply = p.get("text", "")
-                                    clean_reply = sanitize_ai_reply(raw_reply)
-                                    if clean_reply:
-                                        return clean_reply
-                                    elif clean_reply == "" and raw_reply.strip():
-                                        logging.info(f"AI returned ignore token ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
-                                        return DEFAULT_FALLBACK_REPLY
 
-                    # Handle 429 Rate Limiting, 401/403 Account Errors, or 400 Bad Request
-                    if resp.status_code == 429:
-                        err_text = resp.text.lower()
-                        is_quota = "quota" in err_text or "resource_exhausted" in err_text
-                        cooldown = 1800.0 if is_quota else 30.0
-                        key_pool.mark_rate_limited(current_k, cooldown_seconds=cooldown)
-                        logging.warning(f"Tier 1 (Gemini) key 429 limit. Trying next slot...")
-                    elif resp.status_code in (401, 403):
-                        key_pool.mark_rate_limited(current_k, cooldown_seconds=86400.0)
-                        logging.warning(f"Tier 1 (Gemini) key unauthorized/disabled (HTTP {resp.status_code}). Removing key from rotation.")
-                    elif resp.status_code == 400:
-                        logging.warning(f"Tier 1 (Gemini) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
-                    else:
-                        logging.warning(f"Tier 1 (Gemini) attempt {attempt+1} status {resp.status_code}: {resp.text[:100]}")
+                # Handle 429 Rate Limiting, 401/403 Account Errors, or 400 Bad Request
+                if resp.status_code == 429:
+                    err_text = resp.text.lower()
+                    is_quota = "quota" in err_text or "resource_exhausted" in err_text
+                    cooldown = 1800.0 if is_quota else 30.0
+                    key_pool.mark_rate_limited(current_k, cooldown_seconds=cooldown)
+                    logging.warning(f"Tier 1 (Gemini) key 429 limit. Trying next slot...")
+                elif resp.status_code in (401, 403):
+                    key_pool.mark_rate_limited(current_k, cooldown_seconds=86400.0)
+                    logging.warning(f"Tier 1 (Gemini) key unauthorized/disabled (HTTP {resp.status_code}). Removing key from rotation.")
+                elif resp.status_code == 400:
+                    logging.warning(f"Tier 1 (Gemini) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
+                else:
+                    logging.warning(f"Tier 1 (Gemini) attempt {attempt+1} status {resp.status_code}: {resp.text[:100]}")
             except Exception as e:
                 logging.warning(f"Tier 1 (Gemini) exception attempt {attempt+1}: {e}")
                 key_pool.mark_rate_limited(current_k, cooldown_seconds=30.0)
 
     # =========================================================================
-    # TIER 2: OPENROUTER (Slot 4 Failover)
+    # TIER 2: GROQ CLOUD (Slot 5 Failover - Llama 3.3 70B Versatile, sub-second latency)
+    # =========================================================================
+    groq_key = key_pool.get_groq_key()
+    if groq_key:
+        groq_model = get_setting("groq_model_name", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+        logging.info(f"🔄 Cascading to Tier 2: Groq Cloud Failover (Slot 5, Model: {groq_model})...")
+        req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, groq_model)
+
+        groq_messages = build_openai_messages(req_payload["system_instruction"], conversation_history, req_payload["messages"][0]["content"])
+
+        groq_body = {
+            "model": groq_model,
+            "messages": groq_messages,
+            "max_tokens": 600,
+            "temperature": 0.35,
+            "response_format": {"type": "json_object"}
+        }
+        groq_headers = {
+            "Authorization": f"Bearer {groq_key}",
+            "Content-Type": "application/json"
+        }
+        try:
+            client = get_shared_async_client()
+            resp = await client.post("https://api.groq.com/openai/v1/chat/completions", json=groq_body, headers=groq_headers, timeout=12.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    raw_reply = choices[0].get("message", {}).get("content", "")
+                    should_reply, confidence, clean_reply = parse_ai_structured_response(raw_reply)
+                    if should_reply and clean_reply:
+                        logging.info(f"✅ Reply successfully generated by Tier 2 (Groq {groq_model}, confidence: {confidence:.2f})!")
+                        return clean_reply
+                    elif not should_reply and raw_reply.strip():
+                        logging.info(f"Groq returned silence / low confidence / ignore ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
+                        return DEFAULT_FALLBACK_REPLY
+            elif resp.status_code == 429:
+                key_pool.mark_rate_limited(groq_key, cooldown_seconds=60.0)
+            elif resp.status_code in (401, 403):
+                key_pool.mark_rate_limited(groq_key, cooldown_seconds=86400.0)
+            elif resp.status_code == 400:
+                logging.warning(f"Tier 2 (Groq) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
+            logging.warning(f"Tier 2 (Groq) failed: {resp.status_code} {resp.text[:100]}")
+        except Exception as e:
+            logging.warning(f"Tier 2 (Groq) exception: {e}")
+            key_pool.mark_rate_limited(groq_key, cooldown_seconds=30.0)
+
+    # =========================================================================
+    # TIER 3: OPENROUTER (Slot 4 Failover)
     # =========================================================================
     openrouter_key = key_pool.get_openrouter_key()
     if openrouter_key:
         or_model = get_setting("openrouter_model_name", "openrouter/free").strip() or "openrouter/free"
-        logging.info(f"🔄 Cascading to Tier 2: OpenRouter Failover (Slot 4, Model: {or_model})...")
+        logging.info(f"🔄 Cascading to Tier 3: OpenRouter Failover (Slot 4, Model: {or_model})...")
         req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, or_model)
 
-        # Build OpenRouter messages with conversation history injected.
-        # OpenRouter/Groq use OpenAI-compatible format — "user"/"assistant" roles are correct as-is.
-        or_messages = [{"role": "system", "content": req_payload["system_instruction"]}]
-        if conversation_history:
-            for turn in conversation_history:
-                or_messages.append({"role": turn["role"], "content": turn["content"]})
-        or_messages.append({"role": "user", "content": req_payload["messages"][0]["content"]})
+        or_messages = build_openai_messages(req_payload["system_instruction"], conversation_history, req_payload["messages"][0]["content"])
 
         or_body = {
             "model": or_model,
             "messages": or_messages,
-            "max_tokens": 350,
-            "temperature": 0.35
+            "max_tokens": 600,
+            "temperature": 0.35,
+            "response_format": {"type": "json_object"}
         }
         or_headers = {
             "Authorization": f"Bearer {openrouter_key}",
@@ -510,84 +686,32 @@ async def generate_ai_response(
             "X-Title": "CyberSolu Auto"
         }
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post("https://openrouter.ai/api/v1/chat/completions", json=or_body, headers=or_headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        raw_reply = choices[0].get("message", {}).get("content", "")
-                        clean_reply = sanitize_ai_reply(raw_reply)
-                        if clean_reply:
-                            logging.info(f"✅ Reply successfully generated by Tier 2 (OpenRouter {or_model})!")
-                            return clean_reply
-                        elif clean_reply == "" and raw_reply.strip():
-                            logging.info(f"OpenRouter returned ignore token ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
-                            return DEFAULT_FALLBACK_REPLY
-                elif resp.status_code == 429:
-                    key_pool.mark_rate_limited(openrouter_key, cooldown_seconds=60.0)
-                elif resp.status_code in (401, 403):
-                    key_pool.mark_rate_limited(openrouter_key, cooldown_seconds=86400.0)
-                elif resp.status_code == 400:
-                    logging.warning(f"Tier 2 (OpenRouter) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
-                logging.warning(f"Tier 2 (OpenRouter) failed: {resp.status_code} {resp.text[:100]}")
+            client = get_shared_async_client()
+            resp = await client.post("https://openrouter.ai/api/v1/chat/completions", json=or_body, headers=or_headers, timeout=15.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    raw_reply = choices[0].get("message", {}).get("content", "")
+                    should_reply, confidence, clean_reply = parse_ai_structured_response(raw_reply)
+                    if should_reply and clean_reply:
+                        logging.info(f"✅ Reply successfully generated by Tier 3 (OpenRouter {or_model}, confidence: {confidence:.2f})!")
+                        return clean_reply
+                    elif not should_reply and raw_reply.strip():
+                        logging.info(f"OpenRouter returned silence / low confidence / ignore ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
+                        return DEFAULT_FALLBACK_REPLY
+            elif resp.status_code == 429:
+                key_pool.mark_rate_limited(openrouter_key, cooldown_seconds=60.0)
+            elif resp.status_code in (401, 403):
+                key_pool.mark_rate_limited(openrouter_key, cooldown_seconds=86400.0)
+            elif resp.status_code == 400:
+                logging.warning(f"Tier 3 (OpenRouter) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
+            logging.warning(f"Tier 3 (OpenRouter) failed: {resp.status_code} {resp.text[:100]}")
         except Exception as e:
-            logging.warning(f"Tier 2 (OpenRouter) exception: {e}")
+            logging.warning(f"Tier 3 (OpenRouter) exception: {e}")
             key_pool.mark_rate_limited(openrouter_key, cooldown_seconds=30.0)
 
-    # =========================================================================
-    # TIER 3: GROQ CLOUD (Slot 5 Failover - OpenAI GPT OSS 20B / 120B)
-    # =========================================================================
-    groq_key = key_pool.get_groq_key()
-    if groq_key:
-        groq_model = get_setting("groq_model_name", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
-        logging.info(f"🔄 Cascading to Tier 3: Groq Cloud Failover (Slot 5, Model: {groq_model})...")
-        req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, groq_model)
-
-        # Build Groq messages with conversation history injected (same OpenAI-compatible format as OpenRouter).
-        groq_messages = [{"role": "system", "content": req_payload["system_instruction"]}]
-        if conversation_history:
-            for turn in conversation_history:
-                groq_messages.append({"role": turn["role"], "content": turn["content"]})
-        groq_messages.append({"role": "user", "content": req_payload["messages"][0]["content"]})
-
-        groq_body = {
-            "model": groq_model,
-            "messages": groq_messages,
-            "max_tokens": 350,
-            "temperature": 0.35
-        }
-        groq_headers = {
-            "Authorization": f"Bearer {groq_key}",
-            "Content-Type": "application/json"
-        }
-        try:
-            async with httpx.AsyncClient(timeout=12.0) as client:
-                resp = await client.post("https://api.groq.com/openai/v1/chat/completions", json=groq_body, headers=groq_headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        raw_reply = choices[0].get("message", {}).get("content", "")
-                        clean_reply = sanitize_ai_reply(raw_reply)
-                        if clean_reply:
-                            logging.info(f"✅ Reply successfully generated by Tier 3 (Groq {groq_model})!")
-                            return clean_reply
-                        elif clean_reply == "" and raw_reply.strip():
-                            logging.info(f"Groq returned ignore token ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
-                            return DEFAULT_FALLBACK_REPLY
-                elif resp.status_code == 429:
-                    key_pool.mark_rate_limited(groq_key, cooldown_seconds=60.0)
-                elif resp.status_code in (401, 403):
-                    key_pool.mark_rate_limited(groq_key, cooldown_seconds=86400.0)
-                elif resp.status_code == 400:
-                    logging.warning(f"Tier 3 (Groq) HTTP 400 Bad Request: {resp.text[:150]}. Payload issue, NOT disabling key.")
-                logging.warning(f"Tier 3 (Groq) failed: {resp.status_code} {resp.text[:100]}")
-        except Exception as e:
-            logging.warning(f"Tier 3 (Groq) exception: {e}")
-            key_pool.mark_rate_limited(groq_key, cooldown_seconds=30.0)
-
-    logging.warning("All AI tiers (Gemini, OpenRouter, Groq) failed or returned empty response.")
+    logging.warning("All AI tiers (Gemini, Groq, OpenRouter) failed or returned empty response.")
     return DEFAULT_FALLBACK_REPLY
 
 

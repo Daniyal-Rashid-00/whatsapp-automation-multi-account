@@ -16,15 +16,23 @@ def store_secret(ref_key: str, secret_val: str) -> bool:
     """Store secret in OS Keyring or database fallback vault."""
     if not ref_key:
         return False
+    keyring_success = False
     if KEYRING_AVAILABLE:
         try:
             keyring.set_password(SERVICE_NAME, ref_key, secret_val)
+            keyring_success = True
         except Exception as e:
             logging.warning(f"Keyring set_password failed: {e}. Using DB fallback.")
     _FALLBACK_VAULT[ref_key] = secret_val
+    if not keyring_success:
+        try:
+            from database import set_setting
+            set_setting(f"vault_{ref_key}", secret_val)
+        except Exception:
+            pass
     try:
-        from database import set_setting
-        set_setting(f"vault_{ref_key}", secret_val)
+        from ai_key_pool import key_pool
+        key_pool.invalidate_cache()
     except Exception:
         pass
     return True
@@ -62,4 +70,14 @@ def delete_secret(ref_key: str) -> bool:
         except Exception:
             pass
     _FALLBACK_VAULT.pop(ref_key, None)
+    try:
+        from database import delete_setting
+        delete_setting(f"vault_{ref_key}")
+    except Exception:
+        pass
+    try:
+        from ai_key_pool import key_pool
+        key_pool.invalidate_cache()
+    except Exception:
+        pass
     return True

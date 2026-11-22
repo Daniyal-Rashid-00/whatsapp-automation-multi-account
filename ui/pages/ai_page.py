@@ -655,6 +655,12 @@ class AIPage(QWidget):
         set_setting("openrouter_model_name", self.txt_model_openrouter.text().strip() or "openrouter/free")
         set_setting("groq_model_name", self.txt_model_groq.text().strip() or "llama-3.3-70b-versatile")
 
+        try:
+            from ai_key_pool import key_pool
+            key_pool.invalidate_cache()
+        except Exception:
+            pass
+
     def _save_all_ai_settings(self):
         self._save_settings()
         set_setting("ai_system_context", self.txt_system_context.toPlainText().strip())

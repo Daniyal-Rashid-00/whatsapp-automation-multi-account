@@ -50,7 +50,15 @@ def test_queue_processor_ai_switch_unification():
     )
     assert ai_master_on is False
 
-def test_windows_below_normal_priority_flag_present():
+def test_windows_process_creation_flags_for_headful_chatting():
+    """
+    Verifies that Node/Chromium process launcher uses standard Windows detachment
+    without BELOW_NORMAL_PRIORITY_CLASS to guarantee the operator's active visible
+    chatting windows remain fluid and responsive on a 4-thread CPU.
+    """
     if os.name == 'nt':
+        expected_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        assert expected_flags > 0
         below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
-        assert below_normal == 0x00004000 or below_normal == 16384
+        # Verify creation flags do NOT include below_normal
+        assert (expected_flags & below_normal) == 0

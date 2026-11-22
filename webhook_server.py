@@ -85,49 +85,54 @@ async def receive_webhook(request: Request):
         if from_me:
             customer_chat_id = payload.get("to") or payload.get("chatId") or chat_id
             if customer_chat_id:
-                # 1. Ignore if bot recently sent an automated reply to this customer within 30 seconds
-                if was_recently_replied_by_bot(customer_chat_id, within_seconds=30):
-                    return {"status": "ignored_bot_reply"}
+                def _handle_human_reply():
+                    # 1. Ignore if bot recently sent an automated reply to this customer within 30 seconds
+                    if was_recently_replied_by_bot(customer_chat_id, within_seconds=30):
+                        return "ignored_bot_reply"
 
-                # 2. Ignore if this exact message content was just sent by the bot (prevents duplicate assistant history turns)
-                if body and was_recently_sent_same_message(customer_chat_id, body.strip(), within_minutes=2.0):
-                    return {"status": "ignored_bot_reply"}
+                    # 2. Ignore if this exact message content was just sent by the bot (prevents duplicate assistant history turns)
+                    if body and was_recently_sent_same_message(customer_chat_id, body.strip(), within_minutes=2.0):
+                        return "ignored_bot_reply"
 
-                # 3. Ignore historical sync messages older than 60 seconds
-                msg_timestamp = payload.get("t") or payload.get("timestamp")
-                is_historical = False
-                if msg_timestamp:
-                    import time
-                    try:
-                        if time.time() - float(msg_timestamp) > 60:
-                            is_historical = True
-                    except Exception:
-                        pass
-
-                if not is_historical:
-                    takeover_on = get_setting("human_takeover_enabled", "1") == "1"
-                    if takeover_on:
+                    # 3. Ignore historical sync messages older than 60 seconds
+                    msg_timestamp = payload.get("t") or payload.get("timestamp")
+                    is_historical = False
+                    if msg_timestamp:
+                        import time
                         try:
-                            takeover_mins = float(get_setting("human_takeover_minutes", "60"))
-                        except ValueError:
-                            takeover_mins = 60.0
-                        set_human_takeover(customer_chat_id, takeover_mins)
-                        logging.info(f"🤝 Human agent manual reply to {customer_chat_id} via [{session}]. Bot auto-reply paused for {takeover_mins} mins.")
+                            if time.time() - float(msg_timestamp) > 60:
+                                is_historical = True
+                        except Exception:
+                            pass
 
-                    # Save genuine human agent's manual reply to AI conversation history so AI has true context
-                    if body and body.strip() and not is_voice:
-                        try:
-                            context_max_pairs = int(get_setting("ai_context_max_pairs", "3"))
-                            save_conversation_turn(
-                                chat_id=customer_chat_id,
-                                session_name=session or "default",
-                                role="assistant",
-                                content=body.strip(),
-                                max_pairs=context_max_pairs
-                            )
-                            logging.info(f"📝 Saved human agent reply to AI history for {customer_chat_id} ('{body[:35]}')")
-                        except Exception as hist_err:
-                            logging.warning(f"Failed to record human turn in history: {hist_err}")
+                    if not is_historical:
+                        takeover_on = get_setting("human_takeover_enabled", "1") == "1"
+                        if takeover_on:
+                            try:
+                                takeover_mins = float(get_setting("human_takeover_minutes", "60"))
+                            except ValueError:
+                                takeover_mins = 60.0
+                            set_human_takeover(customer_chat_id, takeover_mins)
+                            logging.info(f"🤝 Human agent manual reply to {customer_chat_id} via [{session}]. Bot auto-reply paused for {takeover_mins} mins.")
+
+                        # Save genuine human agent's manual reply to AI conversation history so AI has true context
+                        if body and body.strip() and not is_voice:
+                            try:
+                                context_max_pairs = int(get_setting("ai_context_max_pairs", "3"))
+                                save_conversation_turn(
+                                    chat_id=customer_chat_id,
+                                    session_name=session or "default",
+                                    role="assistant",
+                                    content=body.strip(),
+                                    max_pairs=context_max_pairs
+                                )
+                                logging.info(f"📝 Saved human agent reply to AI history for {customer_chat_id} ('{body[:35]}')")
+                            except Exception as hist_err:
+                                logging.warning(f"Failed to record human turn in history: {hist_err}")
+                    return "ignored_self"
+
+                res = await asyncio.to_thread(_handle_human_reply)
+                return {"status": res}
             return {"status": "ignored_self"}
 
         logging.info(f"📩 Webhook received message {message_id} from {chat_id} (body: '{body[:60]}', isVoice: {is_voice}) via [{session}]")
