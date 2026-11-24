@@ -117,18 +117,32 @@ async def receive_webhook(request: Request):
 
                         # Save genuine human agent's manual reply to AI conversation history so AI has true context
                         if body and body.strip() and not is_voice:
-                            try:
-                                context_max_pairs = int(get_setting("ai_context_max_pairs", "3"))
-                                save_conversation_turn(
-                                    chat_id=customer_chat_id,
-                                    session_name=session or "default",
-                                    role="assistant",
-                                    content=body.strip(),
-                                    max_pairs=context_max_pairs
-                                )
-                                logging.info(f"📝 Saved human agent reply to AI history for {customer_chat_id} ('{body[:35]}')")
-                            except Exception as hist_err:
-                                logging.warning(f"Failed to record human turn in history: {hist_err}")
+                            trimmed_body = body.strip()
+                            # Guard against base64 media data, images, or JSON metadata leaks
+                            is_base64_media = (
+                                trimmed_body.startswith(("/9j/", "data:image", "data:audio", "data:video", "data:application", "iVBORw0KGgo")) or
+                                (len(trimmed_body) > 300 and " " not in trimmed_body[:150])
+                            )
+                            is_json_metadata = (
+                                "{" in trimmed_body and ("should_reply" in trimmed_body or "confidence" in trimmed_body)
+                            )
+                            if is_base64_media:
+                                logging.info(f"Skipping base64 media payload from history recording for {customer_chat_id}")
+                            elif is_json_metadata:
+                                logging.info(f"Skipping JSON metadata string from history recording for {customer_chat_id}")
+                            else:
+                                try:
+                                    context_max_pairs = int(get_setting("ai_context_max_pairs", "3"))
+                                    save_conversation_turn(
+                                        chat_id=customer_chat_id,
+                                        session_name=session or "default",
+                                        role="assistant",
+                                        content=trimmed_body,
+                                        max_pairs=context_max_pairs
+                                    )
+                                    logging.info(f"📝 Saved human agent reply to AI history for {customer_chat_id} ('{trimmed_body[:35]}')")
+                                except Exception as hist_err:
+                                    logging.warning(f"Failed to record human turn in history: {hist_err}")
                     return "ignored_self"
 
                 res = await asyncio.to_thread(_handle_human_reply)

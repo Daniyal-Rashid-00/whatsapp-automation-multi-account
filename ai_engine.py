@@ -66,6 +66,22 @@ def sanitize_ai_reply(reply: str) -> str:
     if re.search(r"<(?:think|reasoning|thought|scratchpad)>", text, flags=re.IGNORECASE):
         return ""
 
+    # 3.5. Zero-tolerance JSON / schema leak blocker:
+    # If the text contains JSON markers, curly braces, or structured output keys,
+    # it must NEVER be sent as a customer-facing WhatsApp reply.
+    if ("{" in text or "}" in text or
+        "should_reply" in text.lower() or
+        "confidence" in text.lower() or
+        '"reply"' in text or "'reply'" in text):
+        logging.warning(f"[sanitize] Blocked raw JSON/metadata leak to customer: {text[:80]!r}")
+        return ""
+
+    # Block standalone truncated tokens or keywords (e.g. 'CAN' from cut off 'CANNOT_ANSWER')
+    clean_upper = text.strip().upper().strip("\"'.,;:")
+    if clean_upper in ("CAN", "CANNOT", "CANNOT_ANSWER", "NULL", "NONE", "TRUE", "FALSE"):
+        logging.info(f"[sanitize] Blocked standalone truncated meta-token: {text!r}")
+        return ""
+
     if not text:
         return ""
 
@@ -209,9 +225,10 @@ def parse_ai_structured_response(raw_text: str) -> Tuple[bool, float, str]:
     """
     Parses LLM response which could be JSON:
       {"should_reply": true/false, "confidence": 0.0-1.0, "reply": "..."}
-    or plain text (backward compatibility fallback).
+    or plain text (backward compatibility fallback for legacy plain-text prompts).
     Returns (should_reply: bool, confidence: float, clean_reply: str).
     Only returns should_reply=True if confidence >= 0.80 and sanitized reply is non-empty.
+    Strictly fails closed: any text resembling JSON or metadata will NEVER fall back to plain-text dispatch.
     """
     if not raw_text or not raw_text.strip():
         return False, 0.0, ""
@@ -225,10 +242,23 @@ def parse_ai_structured_response(raw_text: str) -> Tuple[bool, float, str]:
         else:
             text = re.sub(r"```[a-zA-Z]*", "", text).replace("```", "").strip()
 
-    # Try JSON parsing
-    if text.startswith("{") and text.endswith("}"):
+    # Detect if response is JSON or intended to be structured output
+    is_json_like = (
+        text.startswith("{") or
+        "should_reply" in text.lower() or
+        "\"reply\"" in text or
+        "'reply'" in text or
+        re.search(r'\{\s*"should_reply"', text, re.IGNORECASE) is not None
+    )
+
+    if is_json_like:
+        # Attempt 1: Standard complete JSON parse
         try:
-            data = json.loads(text)
+            # Find the first { and last } to isolate valid JSON object if surrounded by chatter
+            start_brace = text.find("{")
+            end_brace = text.rfind("}")
+            candidate_json = text[start_brace:end_brace+1] if (start_brace != -1 and end_brace > start_brace) else text
+            data = json.loads(candidate_json)
             should_reply = bool(data.get("should_reply", False))
             confidence = float(data.get("confidence", 0.0))
             reply = str(data.get("reply", "") or "")
@@ -239,10 +269,49 @@ def parse_ai_structured_response(raw_text: str) -> Tuple[bool, float, str]:
         except Exception:
             pass
 
-    # Fallback to plain text parsing for non-JSON outputs or legacy models
+        # Attempt 2: Regex recovery for truncated or slightly malformed JSON
+        # Check should_reply flag first
+        match_should = re.search(r'"should_reply"\s*:\s*(true|false|1|0)', text, re.IGNORECASE)
+        if match_should:
+            val = match_should.group(1).lower()
+            if val in ("false", "0"):
+                return False, 0.0, ""
+        else:
+            # If should_reply is not even present in JSON-like text, fail closed
+            if "confidence" in text.lower() and re.search(r'"confidence"\s*:\s*0(?:\.0+)?', text):
+                return False, 0.0, ""
+
+        # Check confidence score
+        match_conf = re.search(r'"confidence"\s*:\s*([0-9]+(?:\.[0-9]+)?)', text)
+        conf = float(match_conf.group(1)) if match_conf else 0.0
+        if conf < 0.80:
+            return False, conf, ""
+
+        # Attempt to extract fully closed reply string: "reply": "..."
+        # Requires the terminating double quote to ensure reply was not sliced mid-sentence!
+        match_reply = re.search(r'"reply"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', text, re.DOTALL)
+        if match_reply:
+            try:
+                extracted_reply = json.loads(f'"{match_reply.group(1)}"')
+            except Exception:
+                extracted_reply = match_reply.group(1).encode().decode('unicode_escape', errors='ignore')
+            clean = sanitize_ai_reply(extracted_reply)
+            if clean:
+                return True, conf, clean
+
+        # Fail closed: Truncated or malformed JSON must NEVER leak raw fragments to customers!
+        logging.warning(f"[parse_ai] Rejected incomplete/malformed JSON output (fail-closed): {text[:80]!r}")
+        return False, 0.0, ""
+
+    # Fallback to plain text parsing ONLY for purely non-JSON outputs (legacy models)
     clean = sanitize_ai_reply(raw_text)
     if clean:
+        # Zero-tolerance check: if clean still contains JSON syntax or brackets, discard it
+        if "{" in clean or "}" in clean or "should_reply" in clean.lower():
+            logging.warning(f"[parse_ai] Blocked residual JSON in plain-text fallback: {clean[:80]!r}")
+            return False, 0.0, ""
         return True, 1.0, clean
+
     return False, 0.0, ""
 
 
@@ -302,7 +371,8 @@ def build_llm_request(rules_context: str, context_box_text: str, sender_id: str,
             {"role": "user", "content": f"{metadata_note}\n\nCustomer message: \"{inbound_body}\""}
         ],
         "generation_config": {
-            "max_output_tokens": 600,
+            "max_output_tokens": 1024,
+            "response_mime_type": "application/json",
             "temperature": 0.35
         }
     }
@@ -543,13 +613,19 @@ async def generate_ai_response(
             sys_text = req_payload["system_instruction"]
 
         gen_config = dict(req_payload["generation_config"])
+        # Ensure structured JSON output for all Gemini text models
+        if not audio_base64:
+            gen_config["response_mime_type"] = "application/json"
+
         # For Gemini 3.5 / 3.6+ models, remove deprecated temperature parameter
         if "gemini-3.5" in active_gemini_model.lower() or "gemini-3.6" in active_gemini_model.lower():
             gen_config.pop("temperature", None)
-            gen_config["max_output_tokens"] = 600
+            gen_config["max_output_tokens"] = 1024
         elif audio_base64:
             gen_config["temperature"] = 0.4
-            gen_config["max_output_tokens"] = 600
+            gen_config["max_output_tokens"] = 1024
+        else:
+            gen_config["max_output_tokens"] = 1024
 
         # Build Gemini contents array — strictly adhering to alternating user/model schema
         # History is skipped for raw audio fallback to keep multimodal binary payload clean.
@@ -594,6 +670,8 @@ async def generate_ai_response(
                                 elif not should_reply and raw_reply.strip():
                                     logging.info(f"AI returned silence / low confidence / ignore ({raw_reply[:30]!r}). Silently ignoring for {sender_id}.")
                                     return DEFAULT_FALLBACK_REPLY
+                            if finish_reason == "MAX_TOKENS":
+                                logging.warning(f"Tier 1 (Gemini) hit MAX_TOKENS cutoff for {sender_id}. Discarding incomplete output safely.")
 
                 # Handle 429 Rate Limiting, 401/403 Account Errors, or 400 Bad Request
                 if resp.status_code == 429:
@@ -627,7 +705,7 @@ async def generate_ai_response(
         groq_body = {
             "model": groq_model,
             "messages": groq_messages,
-            "max_tokens": 600,
+            "max_tokens": 1024,
             "temperature": 0.35,
             "response_format": {"type": "json_object"}
         }
@@ -675,7 +753,7 @@ async def generate_ai_response(
         or_body = {
             "model": or_model,
             "messages": or_messages,
-            "max_tokens": 600,
+            "max_tokens": 1024,
             "temperature": 0.35,
             "response_format": {"type": "json_object"}
         }

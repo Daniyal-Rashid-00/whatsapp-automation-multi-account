@@ -3,6 +3,7 @@ import os
 import json
 import threading
 import re
+import logging
 from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 
@@ -225,6 +226,36 @@ def init_db():
     # Fresh session startup: clear all old queue items, send logs, and dedup so app starts clean
     reset_session_queue_on_startup()
     sync_session_folders_to_db()
+    purge_contaminated_conversation_history()
+
+def purge_contaminated_conversation_history():
+    """
+    Cleanses ai_conversation_history of corrupted rows:
+    - Raw JSON outputs (content containing should_reply, curly braces with reply/confidence)
+    - Base64 image/audio strings (/9j/, data:image)
+    - Truncated meta-tokens ('CAN', 'CANNOT_ANSWER')
+    """
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("""
+            DELETE FROM ai_conversation_history 
+            WHERE content LIKE '%should%' 
+               OR content LIKE '{%'
+               OR content LIKE '%/9j/%' 
+               OR content LIKE 'data:image%'
+               OR content LIKE 'iVBORw0KGgo%'
+               OR UPPER(TRIM(content)) IN ('CAN', 'CANNOT', 'CANNOT_ANSWER');
+        """)
+        deleted_count = cursor.rowcount
+        conn.commit()
+        conn.close()
+        if deleted_count > 0:
+            logging.info(f"[database] Purged {deleted_count} contaminated rows from ai_conversation_history.")
+        return deleted_count
+    except Exception as e:
+        logging.warning(f"[database] Error purging contaminated history: {e}")
+        return 0
 
 def cleanup_stale_records():
     """
@@ -242,7 +273,6 @@ def cleanup_stale_records():
         conn.commit()
         conn.close()
     except Exception as e:
-        import logging
         logging.warning(f"[cleanup] Stale record pruning error: {e}")
 
 def reset_session_queue_on_startup():
@@ -1036,6 +1066,21 @@ def save_conversation_turn(
     """
     if not content or not content.strip():
         return
+
+    clean_text = content.strip()
+    # Defense-in-depth: Never save base64 media payloads or JSON metadata into dialogue memory
+    if (clean_text.startswith(("/9j/", "data:image", "data:audio", "data:video", "data:application", "iVBORw0KGgo")) or
+        (len(clean_text) > 300 and " " not in clean_text[:150])):
+        logging.info(f"[database] Skipped saving base64 media payload to history for {chat_id}")
+        return
+
+    if "{" in clean_text and ("should_reply" in clean_text.lower() or "confidence" in clean_text.lower() or '"reply"' in clean_text):
+        logging.info(f"[database] Skipped saving JSON metadata string to history for {chat_id}")
+        return
+
+    if clean_text.upper().strip("\"'.,;:") in ("CAN", "CANNOT", "CANNOT_ANSWER"):
+        return
+
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -1065,7 +1110,6 @@ def save_conversation_turn(
         conn.commit()
         conn.close()
     except Exception as e:
-        import logging
         logging.warning(f"[conversation_history] Failed to save turn for {chat_id}: {e}")
 
 
@@ -1109,7 +1153,6 @@ def get_conversation_history(
         # Reverse so oldest is first (chronological order for API)
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
     except Exception as e:
-        import logging
         logging.warning(f"[conversation_history] Failed to fetch history for {chat_id}: {e}")
         return []
 
@@ -1133,5 +1176,4 @@ def clear_conversation_history(chat_id: str, session_name: str) -> None:
         conn.commit()
         conn.close()
     except Exception as e:
-        import logging
         logging.warning(f"[conversation_history] Failed to clear history for {chat_id}: {e}")
