@@ -315,7 +315,60 @@ def parse_ai_structured_response(raw_text: str) -> Tuple[bool, float, str]:
     return False, 0.0, ""
 
 
-def build_llm_request(rules_context: str, context_box_text: str, sender_id: str, source_hint, inbound_body: str, model_id: str) -> dict:
+_AI_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "should_reply": {"type": "BOOLEAN"},
+        "confidence": {"type": "NUMBER"},
+        "reply": {"type": "STRING"},
+    },
+    "required": ["should_reply", "confidence", "reply"],
+}
+
+
+def _format_user_turn_prompt(
+    sender_id: str,
+    inbound_body: str,
+    source_hint: Optional[str] = None,
+    quoted_body: Optional[str] = None,
+    quoted_from_me: bool = False,
+    prior_agent_context: Optional[str] = None,
+    leading_assistant_turns: Optional[List[str]] = None,
+) -> str:
+    """Formats the inbound user turn cleanly with quoted & leading agent context."""
+    parts = [f"Customer WhatsApp ID: {sender_id}." + (f" Channel: {source_hint}." if source_hint else "")]
+
+    prior_lines: List[str] = []
+    if leading_assistant_turns:
+        prior_lines.extend(t.strip() for t in leading_assistant_turns if t and t.strip())
+    if prior_agent_context and prior_agent_context.strip():
+        pa = prior_agent_context.strip()
+        if pa not in prior_lines:
+            prior_lines.append(pa)
+    if prior_lines:
+        formatted_prior = "\n".join(f"- {line[:180]}" for line in prior_lines[-2:])
+        parts.append(f"[Prior messages sent by agent before customer replied]:\n{formatted_prior}")
+
+    if quoted_body and quoted_body.strip():
+        who = "Agent's" if quoted_from_me else "Customer/Previous"
+        parts.append(f'[Customer replied directly to {who} quoted message]: "{quoted_body.strip()[:180]}"')
+
+    parts.append(f'Customer message: "{inbound_body}"')
+    return "\n\n".join(parts)
+
+
+def build_llm_request(
+    rules_context: str,
+    context_box_text: str,
+    sender_id: str,
+    source_hint,
+    inbound_body: str,
+    model_id: str,
+    quoted_body: Optional[str] = None,
+    quoted_from_me: bool = False,
+    prior_agent_context: Optional[str] = None,
+    leading_assistant_turns: Optional[List[str]] = None,
+) -> dict:
     """
     Builds the LLM request payload.
     The AI is grounded to the Pre-configured Answers and Knowledge Base with Few-Shot examples.
@@ -326,49 +379,46 @@ def build_llm_request(rules_context: str, context_box_text: str, sender_id: str,
     system_instruction = (
         f"{base_system}\n\n"
         "=== OPERATING GUIDELINES ===\n"
-        "1. SEMANTIC INTENT MATCHING: Customers will ask questions in Roman Urdu (e.g. 'ha?', 'milega?', 'price kya ha?', 'customize shirt ha?'), Urdu, or English with typos or natural phrasing. If their message refers to any Topic / Product in the list below, provide that product's pre-configured details and price.\n"
-        "2. NATURAL & POLITE: Reply politely in Roman Urdu matching the customer's language. Keep replies short (1-2 sentences max). Do NOT use bold (*bold*), italic (_italic_), or emojis. Make replies sound natural like a real human assistant, not a robotic AI.\n"
-        "3. ACCURACY & GROUNDING: Use ONLY the information, pricing, and policies from the list below. Do not invent new prices, products, or fake commitments.\n"
-        "4. UNKNOWN TOPICS & ORDER TRACKING SILENCE: If the customer message is about parcel tracking, existing order status ('parcel kidr tak puhncha?', 'kahan hai parcel', 'tcs office aa gaya?', 'dispatch hua?'), complaints, address details, or ANY question you are not 100% sure about, respond with confidence 0.0 and should_reply false (or exact CANNOT_ANSWER). You do NOT have tracking data. Let human handle it. Never guess dates.\n"
-        "5. CRITICAL — NO REASONING OUTPUT: You MUST output ONLY the JSON object. NEVER output your thought process, analysis, guidelines references, rule names, or any meta-commentary.\n"
-        "6. HARD POLICY CONSTRAINTS (NEVER OVERRIDE): Strictly adhere to the pre-configured products, pricing, delivery times, and policies provided below. Never offer unauthorized discounts or compromise on pre-set terms.\n"
-        "7. ANTI-REPETITION & CONVERSATIONAL CONTEXT: Carefully read previous turns in the conversation. If you already gave the customer an answer in recent messages and they repeat the question or ask for a compromise, acknowledge politely and briefly without repeating identical sentences verbatim, or set should_reply false if they keep looping.\n\n"
+        "1. QUESTIONS VS CUSTOMER SELECTIONS: Customers ask questions in Roman Urdu/Urdu/English. Answer ONLY when they are ASKING a question or inquiring about a product/price matching the knowledge base below. If the customer is answering our question, selecting a color/option (e.g. 'White', 'Black', 'Black color main', 'Black colar ho...'), or giving customization/name details, set should_reply false and reply ''. NEVER repeat available colors back to a customer who already stated their chosen color.\n"
+        "2. QUOTED & PRIOR CONTEXT: Always check [Prior messages sent by agent] and [Customer replied directly to quoted message]. If customer quotes a product (e.g. 'Led Lights photo Frame') and asks 'Price', answer with that exact product's price. If customer quotes 'shawal black ya white?' and replies 'White', set should_reply false.\n"
+        "3. NATURAL & ACCURATE: Reply politely in short Roman Urdu (1-2 sentences max, no bold/italic/emojis). Use ONLY prices, details, and policies from below; never invent prices or commitments.\n"
+        "4. SILENCE & CANNOT_ANSWER UNIFICATION: Whenever the instructions above say CANNOT_ANSWER or ignore — including tracking, existing parcel status, complaints, discounts, addresses, pic requests, unclear queries, or color/customization selections — respond with {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}.\n"
+        "5. CRITICAL — NO REASONING OUTPUT: Output ONLY the JSON object. Never output thought process or meta-commentary.\n"
+        "6. ANTI-REPETITION & CONVERSATIONAL CONTEXT: Check previous turns carefully. Do not repeat identical answers verbatim; set should_reply false if customer keeps looping.\n\n"
         "=== FEW-SHOT GROUNDING EXAMPLES ===\n"
-        "Example 1 (Product Match):\n"
-        "Customer: 'Watch box par pic print ho jaye gi?'\n"
-        "Output: {\"should_reply\": true, \"confidence\": 0.98, \"reply\": \"G bilkul, watch box par picture print ho jaye gi.\"}\n\n"
-        "Example 2 (Pricing Inquiry):\n"
-        "Customer: 'LED frame price aur delivery charges kitne hain?'\n"
-        "Output: {\"should_reply\": true, \"confidence\": 0.95, \"reply\": \"LED frame 2200 ka hai aur flat 200 delivery charges hain.\"}\n\n"
-        "Example 3 (Tracking Inquiry - Out of Scope):\n"
-        "Customer: 'Mera parcel TCS office pohncha hai ya nahi?'\n"
+        "Example 1 (Quoted Product Price):\n"
+        "Customer (quoting 'Led Lights photo Frame'): 'Price'\n"
+        "Output: {\"should_reply\": true, \"confidence\": 0.98, \"reply\": \"LED frame 2150 ka hai aur 200 delivery, total 2350.\"}\n\n"
+        "Example 2 (Color Choice / Selection - MUST STAY SILENT):\n"
+        "Customer (quoting 'shawal black ya white?' or stating): 'White' / 'Black main' / 'Black colar ho or gold colar k name ho'\n"
         "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
-        "Example 4 (Bargaining - Out of Scope):\n"
-        "Customer: '500 kam kar do bhai please'\n"
-        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
-        "Example 5 (Damaged Goods / Complaint - Out of Scope):\n"
-        "Customer: 'Parcel toota hua mila hai, return karna hai'\n"
-        "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
-        "Example 6 (Address Submission - Out of Scope):\n"
-        "Customer: 'House 14 street 2 near bilal masjid lahore 03001234567'\n"
+        "Example 3 (Color Availability Question):\n"
+        "Customer: 'Shawal ke aur kaun se colors available hain?'\n"
+        "Output: {\"should_reply\": true, \"confidence\": 0.98, \"reply\": \"shawal black and white color ma ha.\"}\n\n"
+        "Example 4 (Out of Scope: Tracking / Discount / Complaint / Address):\n"
+        "Customer: 'Parcel kidr pohncha?' / '500 kam kar do' / 'House 14 street 2 lahore 03001234567'\n"
         "Output: {\"should_reply\": false, \"confidence\": 0.0, \"reply\": \"\"}\n\n"
         "=== OUTPUT FORMAT ===\n"
-        "Respond with ONLY a valid single-line JSON object:\n"
-        "{\"should_reply\": true|false, \"confidence\": 0.0-1.0, \"reply\": \"...\"}\n"
-        "If should_reply is false, reply MUST be empty string \"\".\n\n"
+        "Respond with ONLY valid single-line JSON: {\"should_reply\": true|false, \"confidence\": 0.0-1.0, \"reply\": \"...\"}. If should_reply is false, reply MUST be \"\".\n\n"
         "=== [PRE-CONFIGURED PRODUCTS & ANSWERS] ===\n"
         f"{rules_context}"
     )
 
-    metadata_note = f"Customer WhatsApp ID: {sender_id}."
-    if source_hint:
-        metadata_note += f" Channel: {source_hint}."
+    user_content = _format_user_turn_prompt(
+        sender_id=sender_id,
+        inbound_body=inbound_body,
+        source_hint=source_hint,
+        quoted_body=quoted_body,
+        quoted_from_me=quoted_from_me,
+        prior_agent_context=prior_agent_context,
+        leading_assistant_turns=leading_assistant_turns,
+    )
 
     return {
         "model": model_id,
         "system_instruction": system_instruction,
         "messages": [
-            {"role": "user", "content": f"{metadata_note}\n\nCustomer message: \"{inbound_body}\""}
+            {"role": "user", "content": user_content}
         ],
         "generation_config": {
             "max_output_tokens": 1024,
@@ -534,7 +584,10 @@ async def generate_ai_response(
     audio_base64: Optional[str] = None,
     audio_mime_type: Optional[str] = None,
     session_name: Optional[str] = None,
-    conversation_history: Optional[List[Dict[str, str]]] = None
+    conversation_history: Optional[List[Dict[str, str]]] = None,
+    quoted_body: Optional[str] = None,
+    quoted_from_me: bool = False,
+    prior_agent_context: Optional[str] = None,
 ) -> str:
     """
     Generates AI response using a 3-Tier Multi-Provider Cascade:
@@ -561,6 +614,19 @@ async def generate_ai_response(
             inbound_body = transcript
             audio_base64 = None  # Now converted to text — 95% token savings & 100% provider compatibility!
 
+    # Preserve leading assistant/agent messages that turn sanitizers drop so questions like 'shawal black ya white?' remain visible
+    leading_assistant_turns: List[str] = []
+    if conversation_history and not audio_base64:
+        for turn in conversation_history:
+            if turn.get("role") == "assistant":
+                txt = (turn.get("content") or "").strip()
+                if txt:
+                    leading_assistant_turns.append(txt[:180])
+            else:
+                break
+        if len(leading_assistant_turns) > 2:
+            leading_assistant_turns = leading_assistant_turns[-2:]
+
     # Fetch active rules to provide AI with live Rule Book context (filtered for current account)
     rules = get_all_rules()
     rules_lines = []
@@ -580,7 +646,18 @@ async def generate_ai_response(
     gemini_keys = key_pool.get_gemini_keys()
     if gemini_keys:
         active_gemini_model = audio_fallback_model if audio_base64 else configured_gemini_model
-        req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, active_gemini_model)
+        req_payload = build_llm_request(
+            rules_context,
+            context_text,
+            sender_id,
+            source_hint,
+            inbound_body,
+            active_gemini_model,
+            quoted_body=quoted_body,
+            quoted_from_me=quoted_from_me,
+            prior_agent_context=prior_agent_context,
+            leading_assistant_turns=leading_assistant_turns,
+        )
 
         user_parts = []
         if audio_base64:
@@ -613,9 +690,10 @@ async def generate_ai_response(
             sys_text = req_payload["system_instruction"]
 
         gen_config = dict(req_payload["generation_config"])
-        # Ensure structured JSON output for all Gemini text models
+        # Ensure structured JSON output + OpenAPI schema enforcement for all Gemini text models
         if not audio_base64:
             gen_config["response_mime_type"] = "application/json"
+            gen_config["response_schema"] = _AI_RESPONSE_SCHEMA
 
         # For Gemini 3.5 / 3.6+ models, remove deprecated temperature parameter
         if "gemini-3.5" in active_gemini_model.lower() or "gemini-3.6" in active_gemini_model.lower():
@@ -698,7 +776,18 @@ async def generate_ai_response(
     if groq_key:
         groq_model = get_setting("groq_model_name", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
         logging.info(f"🔄 Cascading to Tier 2: Groq Cloud Failover (Slot 5, Model: {groq_model})...")
-        req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, groq_model)
+        req_payload = build_llm_request(
+            rules_context,
+            context_text,
+            sender_id,
+            source_hint,
+            inbound_body,
+            groq_model,
+            quoted_body=quoted_body,
+            quoted_from_me=quoted_from_me,
+            prior_agent_context=prior_agent_context,
+            leading_assistant_turns=leading_assistant_turns,
+        )
 
         groq_messages = build_openai_messages(req_payload["system_instruction"], conversation_history, req_payload["messages"][0]["content"])
 
@@ -746,7 +835,18 @@ async def generate_ai_response(
     if openrouter_key:
         or_model = get_setting("openrouter_model_name", "openrouter/free").strip() or "openrouter/free"
         logging.info(f"🔄 Cascading to Tier 3: OpenRouter Failover (Slot 4, Model: {or_model})...")
-        req_payload = build_llm_request(rules_context, context_text, sender_id, source_hint, inbound_body, or_model)
+        req_payload = build_llm_request(
+            rules_context,
+            context_text,
+            sender_id,
+            source_hint,
+            inbound_body,
+            or_model,
+            quoted_body=quoted_body,
+            quoted_from_me=quoted_from_me,
+            prior_agent_context=prior_agent_context,
+            leading_assistant_turns=leading_assistant_turns,
+        )
 
         or_messages = build_openai_messages(req_payload["system_instruction"], conversation_history, req_payload["messages"][0]["content"])
 

@@ -37,6 +37,34 @@ function setLidCache(cleanLid, val) {
   lidToPhoneCache.set(cleanLid, val);
 }
 
+/**
+ * Extracts quoted message preview text & sender ownership directly from serialized msg._data
+ * in 0ms without triggering Puppeteer CDP round-trips.
+ */
+function extractQuotedInfo(msgData, myWid) {
+  if (!msgData || !msgData.quotedMsg) {
+    return { quotedBody: '', quotedFromMe: false };
+  }
+  const qm = msgData.quotedMsg;
+  const qTitle = (qm.title || '').trim();
+  const qMain = (qm.body || qm.caption || qm.description || qm.pollName || '').trim();
+  let quotedBody = '';
+  if (qTitle && qMain && qTitle !== qMain && !qMain.includes(qTitle)) {
+    quotedBody = `${qTitle} - ${qMain}`;
+  } else {
+    quotedBody = qTitle || qMain;
+  }
+  if (quotedBody.length > 180) {
+    quotedBody = quotedBody.slice(0, 180) + '...';
+  }
+  const qp = msgData.quotedParticipant || '';
+  const quotedFromMe = Boolean(
+    (qm.id && qm.id.fromMe) ||
+    (qp && myWid && (qp === myWid || (typeof qp === 'object' && qp._serialized === myWid)))
+  );
+  return { quotedBody, quotedFromMe };
+}
+
 async function sendWebhookPayload(eventData) {
   try {
     const data = JSON.stringify(eventData);
@@ -671,7 +699,9 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
             pushName = senderPhone;
           }
           const displayBody = body || (isVoice ? '🎤 [Voice Note]' : '');
-          console.log(`📩 [${sessionName}] Inbound message from ${pushName} (${fromJid}${realPhoneNumber ? ` -> ${realPhoneNumber}` : ''}): "${displayBody.slice(0, 80)}" (isVoice: ${isVoice})`);
+          const myWid = (sessionObj.client && sessionObj.client.info && sessionObj.client.info.wid && sessionObj.client.info.wid._serialized) || '';
+          const { quotedBody, quotedFromMe } = extractQuotedInfo(msg._data, myWid);
+          console.log(`📩 [${sessionName}] Inbound message from ${pushName} (${fromJid}${realPhoneNumber ? ` -> ${realPhoneNumber}` : ''}): "${displayBody.slice(0, 80)}"${quotedBody ? ` [Quoted: "${quotedBody.slice(0, 40)}"]` : ''} (isVoice: ${isVoice})`);
           sendWebhookPayload({
             event: 'message',
             session: sessionName,
@@ -685,6 +715,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
               lid: fromJid.endsWith('@lid') ? fromJid : null,
               name: pushName,
               body: displayBody,
+              quotedBody: quotedBody || null,
+              quotedFromMe: quotedFromMe,
               fromMe: false,
               timestamp: timestamp,
               hasMedia: hasMedia,
@@ -1140,10 +1172,13 @@ app.get('/api/unread-messages', async (req, res) => {
               // Only chats with unreadCount > 0 or marked unread
               if (unread <= 0 && !markedUnread) continue;
 
-              // Collect unread customer messages to preserve full conversation context in Catch-Up
+              // Collect unread customer messages + quoted context + recent agent questions in one evaluate pass
               let lastMsg = null;
               const chatMsgs = c.msgs ? (c.msgs.getModelsArray ? c.msgs.getModelsArray() : (c.msgs.models || c.msgs._models || [])) : [];
               const unreadTexts = [];
+              const quotedTexts = [];
+              const priorAgentTexts = [];
+              let quotedFromMe = false;
               let hasVoice = false;
               const unreadLimit = Math.max(unread, 1);
               let collected = 0;
@@ -1153,7 +1188,21 @@ app.get('/api/unread-messages', async (req, res) => {
                 if (!m) continue;
                 const isFromMe = Boolean(m.fromMe || (m.id && m.id.fromMe));
                 if (isFromMe) {
-                  // Hit prior agent/human reply — stop capturing previous thread
+                  // Collect up to 2 recent agent/bot messages right above unread batch for context, then stop
+                  let j = i;
+                  let agentCount = 0;
+                  while (j >= 0 && agentCount < 2 && (i - j) < 6) {
+                    const am = chatMsgs[j];
+                    j--;
+                    if (!am) continue;
+                    const amFromMe = Boolean(am.fromMe || (am.id && am.id.fromMe));
+                    if (!amFromMe) break;
+                    const aText = (am.body || am.caption || '').trim();
+                    if (aText && !aText.startsWith('/9j/') && aText.length <= 280) {
+                      priorAgentTexts.unshift(aText.length > 140 ? aText.slice(0, 140) + '...' : aText);
+                      agentCount++;
+                    }
+                  }
                   break;
                 }
                 if (!lastMsg) {
@@ -1162,6 +1211,18 @@ app.get('/api/unread-messages', async (req, res) => {
                 const mType = String(m.type || '').toLowerCase();
                 const mIsVoice = (mType === 'ptt' || mType === 'audio' || mType === 'voice');
                 if (mIsVoice) hasVoice = true;
+
+                // Read inline quoted message model if customer swiped/replied to a specific message
+                const qm = m.quotedMsg || (m._data && m._data.quotedMsg) || null;
+                if (qm && quotedTexts.length < 2) {
+                  const qTitle = (qm.title || '').trim();
+                  const qMain = (qm.body || qm.caption || qm.description || qm.pollName || '').trim();
+                  const qCombined = (qTitle && qMain && qTitle !== qMain && !qMain.includes(qTitle)) ? `${qTitle} - ${qMain}` : (qTitle || qMain);
+                  if (qCombined) {
+                    quotedTexts.unshift(qCombined.length > 120 ? qCombined.slice(0, 120) + '...' : qCombined);
+                    if (qm.id && qm.id.fromMe) quotedFromMe = true;
+                  }
+                }
 
                 const text = (m.body || m.caption || (mIsVoice ? '🎤 [Voice Note]' : '')).trim();
                 if (text) {
@@ -1214,6 +1275,9 @@ app.get('/api/unread-messages', async (req, res) => {
                 unreadCount: unread || 1,
                 messageId: msgId,
                 body: body,
+                quotedBody: quotedTexts.length > 0 ? quotedTexts.join(' | ') : null,
+                quotedFromMe: quotedFromMe,
+                priorAgentContext: priorAgentTexts.length > 0 ? priorAgentTexts.join(' | ') : null,
                 isVoice: isVoice,
                 timestamp: msgTimestamp || Math.floor(Date.now() / 1000)
               });
@@ -1234,6 +1298,9 @@ app.get('/api/unread-messages', async (req, res) => {
                 unreadCount: item.unreadCount,
                 messageId: item.messageId,
                 body: item.body,
+                quotedBody: item.quotedBody || null,
+                quotedFromMe: Boolean(item.quotedFromMe),
+                priorAgentContext: item.priorAgentContext || null,
                 isVoice: item.isVoice,
                 timestamp: item.timestamp,
                 timeFormatted: new Date(item.timestamp * 1000).toLocaleString()

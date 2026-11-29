@@ -2,6 +2,7 @@ import sqlite3
 import os
 import json
 import threading
+import time
 import re
 import logging
 from typing import List, Dict, Any, Optional, Tuple
@@ -315,8 +316,11 @@ def clear_db():
     cursor.execute("DELETE FROM whatsapp_accounts;")
     cursor.execute("DELETE FROM cooldown_ledger;")
     cursor.execute("DELETE FROM human_takeover_ledger;")
+    cursor.execute("DELETE FROM ai_conversation_history;")
     conn.commit()
     conn.close()
+    with _inflight_lock:
+        _inflight_bot_replies.clear()
 
 # In-process guard: prevents sync_session_folders_to_db from re-inserting sessions
 # deleted during the CURRENT process lifetime (folder deletion handles cross-restart persistence).
@@ -812,6 +816,66 @@ def was_recently_replied_by_bot(chat_id: str, within_seconds: int = 15) -> bool:
         return float(row['min_secs']) < within_seconds
     return False
 
+def _normalize_msg_text(t: str) -> str:
+    return re.sub(r'\s+', ' ', t.strip().lower())
+
+
+_inflight_lock = threading.Lock()
+_inflight_bot_replies: Dict[str, float] = {}
+
+
+def _prune_inflight_locked(now: float) -> None:
+    if len(_inflight_bot_replies) > 200:
+        expired = [k for k, exp in _inflight_bot_replies.items() if exp <= now]
+        for k in expired:
+            _inflight_bot_replies.pop(k, None)
+
+
+def register_inflight_bot_reply(chat_id: str, content: str, ttl_seconds: float = 45.0) -> None:
+    """Registers an outbound bot reply in memory before WAHA send_text/send_file to prevent webhook echo races."""
+    if not chat_id or not content or not content.strip():
+        return
+    norm = _normalize_msg_text(content)
+    now = time.monotonic()
+    exp = now + ttl_seconds
+    related = _get_related_chat_ids(chat_id)
+    with _inflight_lock:
+        _prune_inflight_locked(now)
+        for target in related:
+            _inflight_bot_replies[f"{target}::{norm}"] = exp
+
+
+def clear_inflight_bot_reply(chat_id: str, content: str) -> None:
+    """Removes an in-flight bot reply marker (e.g. if send_text failed)."""
+    if not chat_id or not content or not content.strip():
+        return
+    norm = _normalize_msg_text(content)
+    related = _get_related_chat_ids(chat_id)
+    with _inflight_lock:
+        for target in related:
+            _inflight_bot_replies.pop(f"{target}::{norm}", None)
+
+
+def is_bot_echo_message(chat_id: str, content: str) -> bool:
+    """
+    Returns True if an outgoing webhook matches an in-flight bot dispatch
+    or a recent bot reply with the same normalized text (within 2 minutes).
+    """
+    if not chat_id or not content or not content.strip():
+        return False
+    norm = _normalize_msg_text(content)
+    now = time.monotonic()
+    related = _get_related_chat_ids(chat_id)
+    with _inflight_lock:
+        for target in related:
+            exp = _inflight_bot_replies.get(f"{target}::{norm}")
+            if exp is not None and exp > now:
+                return True
+    if norm == "__media__":
+        return was_recently_replied_by_bot(chat_id, within_seconds=30)
+    return was_recently_sent_same_message(chat_id, content, within_minutes=2.0)
+
+
 def was_recently_sent_same_message(chat_id: str, candidate_reply: str, within_minutes: float = 15.0) -> bool:
     """
     Checks if the exact same response was already sent to this customer
@@ -834,12 +898,9 @@ def was_recently_sent_same_message(chat_id: str, candidate_reply: str, within_mi
     rows = cursor.fetchall()
     conn.close()
 
-    def _normalize(t: str) -> str:
-        return re.sub(r'\s+', ' ', t.strip().lower())
-
-    cand_norm = _normalize(candidate_reply)
+    cand_norm = _normalize_msg_text(candidate_reply)
     for r in rows:
-        if _normalize(r['content']) == cand_norm:
+        if _normalize_msg_text(r['content']) == cand_norm:
             return True
     return False
 

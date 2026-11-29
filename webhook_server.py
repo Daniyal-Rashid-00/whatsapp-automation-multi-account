@@ -10,8 +10,7 @@ from database import (
     is_message_duplicate,
     enqueue_inbound_message,
     set_human_takeover,
-    was_recently_replied_by_bot,
-    was_recently_sent_same_message,
+    is_bot_echo_message,
     is_number_excluded,
     remember_lid_mapping,
     save_conversation_turn
@@ -86,13 +85,13 @@ async def receive_webhook(request: Request):
             customer_chat_id = payload.get("to") or payload.get("chatId") or chat_id
             if customer_chat_id:
                 def _handle_human_reply():
-                    # 1. Ignore if bot recently sent an automated reply to this customer within 30 seconds
-                    if was_recently_replied_by_bot(customer_chat_id, within_seconds=30):
-                        return "ignored_bot_reply"
-
-                    # 2. Ignore if this exact message content was just sent by the bot (prevents duplicate assistant history turns)
-                    if body and was_recently_sent_same_message(customer_chat_id, body.strip(), within_minutes=2.0):
-                        return "ignored_bot_reply"
+                    # Ignore bot's own outgoing echo (matching text or inflight media) without blocking distinct manual human follow-ups
+                    if body and body.strip():
+                        if is_bot_echo_message(customer_chat_id, body):
+                            return "ignored_bot_reply"
+                    elif has_media or is_voice:
+                        if is_bot_echo_message(customer_chat_id, "__MEDIA__"):
+                            return "ignored_bot_reply"
 
                     # 3. Ignore historical sync messages older than 60 seconds
                     msg_timestamp = payload.get("t") or payload.get("timestamp")
@@ -149,7 +148,9 @@ async def receive_webhook(request: Request):
                 return {"status": res}
             return {"status": "ignored_self"}
 
-        logging.info(f"📩 Webhook received message {message_id} from {chat_id} (body: '{body[:60]}', isVoice: {is_voice}) via [{session}]")
+        quoted_body = (payload.get("quotedBody") or "").strip()
+        quote_tag = f", quoted: '{quoted_body[:40]}'" if quoted_body else ""
+        logging.info(f"📩 Webhook received message {message_id} from {chat_id} (body: '{body[:60]}'{quote_tag}, isVoice: {is_voice}) via [{session}]")
 
         if not message_id or not chat_id:
             logging.warning("Received message payload without id or from")

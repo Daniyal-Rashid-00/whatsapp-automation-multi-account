@@ -19,6 +19,8 @@ from database import (
     get_phone_for_lid,
     get_conversation_history,
     save_conversation_turn,
+    register_inflight_bot_reply,
+    clear_inflight_bot_reply,
 )
 from rule_engine import match_inbound_message
 from ai_engine import generate_ai_response
@@ -55,12 +57,22 @@ _INQUIRY_WORDS = {
     "bhejte", "bhejo", "bhejen", "karain", "karte", "mil", "milega", "milegi", "rate", "cost", "price"
 }
 
+_COLOR_WORDS = {
+    "white", "black", "safed", "kala", "kali", "blue", "red", "green",
+    "pink", "golden", "gold", "silver", "brown", "offwhite", "grey", "gray"
+}
+
+_COLOR_FILLERS = {
+    "color", "colour", "colar", "clr", "ma", "me", "mein", "main",
+    "walay", "wala", "wali", "one", "plz", "please", "g", "ji", "off"
+}
+
 
 def _should_prefilter_message(body: str, is_voice: bool) -> Optional[str]:
     """
     Checks if an inbound text message should be filtered out at code-level before reaching AI.
-    Returns a reason string ('acknowledgement' or 'address') if it should be dropped, or None if it should proceed.
-    Guards customer questions (e.g. 'kya lahore near gulberg delivery ho jaye gi?') from being falsely dropped as addresses.
+    Returns a reason string ('acknowledgement', 'color selection', or 'address') if dropped, else None.
+    Guards customer questions (e.g. 'kya lahore delivery ho jaye gi?', 'white ha?') from being falsely dropped.
     """
     if is_voice or not body:
         return None
@@ -76,9 +88,15 @@ def _should_prefilter_message(body: str, is_voice: bool) -> Optional[str]:
     if 1 <= len(words) <= 3 and all(w in _ACK_PHRASES for w in words):
         return f"acknowledgement phrase ('{clean_punc}')"
 
-    # If message is clearly an inquiry/question, NEVER drop as address
+    # If message is clearly an inquiry/question, NEVER drop as color selection or address
     if "?" in body_clean or any(re.search(rf"\b{re.escape(w)}\b", body_clean) for w in _INQUIRY_WORDS):
         return None
+
+    # 1.5 Unambiguous short color selection (e.g. 'White', 'Black', 'Black main', 'Colour white')
+    if 1 <= len(words) <= 3:
+        has_color = any(w in _COLOR_WORDS for w in words)
+        if has_color and all(w in (_COLOR_WORDS | _COLOR_FILLERS) for w in words):
+            return f"pure color selection ('{clean_punc}')"
 
     # 2. Address / Contact details check
     has_phone_or_postal = bool(re.search(r'\b\d{7,13}\b', body))
@@ -306,61 +324,41 @@ class DurableQueueProcessor:
                 context_max_pairs = 3
                 context_expiry_hours = 24
 
+            quoted_body = (payload_dict.get("quotedBody") or "").strip()
+            quoted_from_me = bool(payload_dict.get("quotedFromMe", False))
+            prior_agent_context = (payload_dict.get("priorAgentContext") or "").strip()
+
+            def _build_saved_user_turn() -> str:
+                raw_b = body.strip()
+                if not raw_b:
+                    return ""
+                if quoted_body:
+                    return f'[Quoted: "{quoted_body[:80]}"] {raw_b}'
+                return raw_b
+
             if ai_master_on and ai_mode == "ai_only":
                 # Mode 2: Exclusive AI Mode (Rules Bypassed)
                 logging.info(f"Exclusive AI Mode active for {msg_id} via session [{session_name}] (is_voice: {is_voice})")
-
-                # Fetch per-customer conversation history if context is enabled
-                history = []
-                if context_enabled:
-                    try:
-                        history = get_conversation_history(chat_id, session_name, max_pairs=context_max_pairs, max_age_hours=context_expiry_hours)
-                    except Exception as hist_err:
-                        logging.warning(f"[context] Failed to load history for {chat_id}: {hist_err}")
-
-                ai_reply = await generate_ai_response(
-                    sender_id=chat_id,
-                    inbound_body=body or "[Customer sent a voice note]",
+                await self._dispatch_ai_reply(
+                    msg_id=msg_id,
+                    chat_id=chat_id,
+                    body=body,
+                    is_voice=is_voice,
                     audio_base64=audio_base64,
-                    audio_mime_type=audio_mime,
+                    audio_mime=audio_mime,
                     session_name=session_name,
-                    conversation_history=history or None
+                    context_enabled=context_enabled,
+                    context_max_pairs=context_max_pairs,
+                    context_expiry_hours=context_expiry_hours,
+                    quoted_body=quoted_body,
+                    quoted_from_me=quoted_from_me,
+                    prior_agent_context=prior_agent_context,
+                    saved_user_turn=_build_saved_user_turn(),
                 )
-
-                if not ai_reply or not ai_reply.strip():
-                    logging.info(f"AI response empty/failsafe for message {msg_id}. Message ignored cleanly.")
-                    update_queue_status(msg_id, "ignored")
-                    return
-
-                # Anti-Repetition Guard: Do not send identical AI reply if customer was already given it recently
-                if was_recently_sent_same_message(chat_id, ai_reply, within_minutes=15.0):
-                    logging.info(f"🔁 Anti-repetition: Dropped duplicate AI response to {chat_id} ('{ai_reply[:40]}...')")
-                    update_queue_status(msg_id, "ignored")
-                    return
-
-                allowed, reason = await check_and_apply_rate_limit(chat_id)
-                if not allowed:
-                    logging.warning(f"Rate governor blocked AI dispatch for {msg_id}: {reason}")
-                    update_queue_status(msg_id, "failed")
-                    return
-
-                sent_ok = await self.waha_client.send_text(chat_id, ai_reply, session=session_name)
-                if sent_ok:
-                    record_reply_timestamp(chat_id)  # Record immediately upon text dispatch
-                    update_queue_status(msg_id, "done")
-                    # Save conversation turns for next message's context
-                    if context_enabled and body.strip():
-                        try:
-                            save_conversation_turn(chat_id, session_name, "user", body.strip(), max_pairs=context_max_pairs)
-                            save_conversation_turn(chat_id, session_name, "assistant", ai_reply, max_pairs=context_max_pairs)
-                        except Exception as save_err:
-                            logging.warning(f"[context] Failed to save turns for {chat_id}: {save_err}")
-                else:
-                    logging.error(f"Failed to dispatch AI reply for message {msg_id} via session [{session_name}]")
-                    update_queue_status(msg_id, "failed")
 
             else:
                 # Mode 1: Hybrid Mode (Rules First, AI Fallback)
+                # Static rules match ONLY on customer's message body (not quoted text) to prevent false keyword triggers
                 rules_master_on = self._settings_cache.get("rules_master_enabled", "1") == "1"
                 matched_rule = None
                 if rules_master_on and not is_voice:
@@ -388,9 +386,12 @@ class DurableQueueProcessor:
 
                     send_success = True
                     if resp_text:
+                        register_inflight_bot_reply(chat_id, resp_text)
                         send_success = await self.waha_client.send_text(chat_id, resp_text, session=session_name)
                         if send_success:
                             record_reply_timestamp(chat_id)  # Record immediately upon text dispatch
+                        else:
+                            clear_inflight_bot_reply(chat_id, resp_text)
 
                     # Dispatch file attachments if linked
                     attachments = matched_rule.get('attachments', [])
@@ -405,6 +406,7 @@ class DurableQueueProcessor:
                                 resolved_phone = clean_rp
 
                     for att in attachments:
+                        register_inflight_bot_reply(chat_id, "__MEDIA__")
                         file_ok = await self.waha_client.send_file(
                             chat_id=chat_id,
                             local_path=att['local_file_path'],
@@ -415,15 +417,17 @@ class DurableQueueProcessor:
                             phone=resolved_phone
                         )
                         if not file_ok:
+                            clear_inflight_bot_reply(chat_id, "__MEDIA__")
                             send_success = False
 
                     if send_success:
                         update_queue_status(msg_id, "done")
                         record_reply_timestamp(chat_id)
                         # Save rule reply to history so AI knows what was told to customer
-                        if context_enabled and body.strip() and resp_text:
+                        user_turn = _build_saved_user_turn()
+                        if context_enabled and user_turn and resp_text:
                             try:
-                                save_conversation_turn(chat_id, session_name, "user", body.strip(), max_pairs=context_max_pairs)
+                                save_conversation_turn(chat_id, session_name, "user", user_turn, max_pairs=context_max_pairs)
                                 save_conversation_turn(chat_id, session_name, "assistant", resp_text, max_pairs=context_max_pairs)
                             except Exception as save_err:
                                 logging.warning(f"[context] Failed to save rule turns for {chat_id}: {save_err}")
@@ -434,55 +438,22 @@ class DurableQueueProcessor:
                 elif ai_master_on:
                     # Hybrid Mode: No rule matched (or is voice note) -> trigger AI fallback
                     logging.info(f"Hybrid Mode: Triggering AI response for message {msg_id} via session [{session_name}] (is_voice: {is_voice})")
-
-                    # Fetch per-customer conversation history if context is enabled
-                    history = []
-                    if context_enabled:
-                        try:
-                            history = get_conversation_history(chat_id, session_name, max_pairs=context_max_pairs, max_age_hours=context_expiry_hours)
-                        except Exception as hist_err:
-                            logging.warning(f"[context] Failed to load history for {chat_id}: {hist_err}")
-
-                    ai_reply = await generate_ai_response(
-                        sender_id=chat_id,
-                        inbound_body=body or "[Customer sent a voice note]",
+                    await self._dispatch_ai_reply(
+                        msg_id=msg_id,
+                        chat_id=chat_id,
+                        body=body,
+                        is_voice=is_voice,
                         audio_base64=audio_base64,
-                        audio_mime_type=audio_mime,
+                        audio_mime=audio_mime,
                         session_name=session_name,
-                        conversation_history=history or None
+                        context_enabled=context_enabled,
+                        context_max_pairs=context_max_pairs,
+                        context_expiry_hours=context_expiry_hours,
+                        quoted_body=quoted_body,
+                        quoted_from_me=quoted_from_me,
+                        prior_agent_context=prior_agent_context,
+                        saved_user_turn=_build_saved_user_turn(),
                     )
-
-                    if not ai_reply or not ai_reply.strip():
-                        logging.info(f"AI response empty/failsafe for message {msg_id}. Message ignored cleanly.")
-                        update_queue_status(msg_id, "ignored")
-                        return
-
-                    # Anti-Repetition Guard: Do not send identical AI reply if customer was already given it recently
-                    if was_recently_sent_same_message(chat_id, ai_reply, within_minutes=15.0):
-                        logging.info(f"🔁 Anti-repetition: Dropped duplicate AI response to {chat_id} ('{ai_reply[:40]}...')")
-                        update_queue_status(msg_id, "ignored")
-                        return
-
-                    allowed, reason = await check_and_apply_rate_limit(chat_id)
-                    if not allowed:
-                        logging.warning(f"Rate governor blocked AI dispatch for {msg_id}: {reason}")
-                        update_queue_status(msg_id, "failed")
-                        return
-
-                    sent_ok = await self.waha_client.send_text(chat_id, ai_reply, session=session_name)
-                    if sent_ok:
-                        record_reply_timestamp(chat_id)  # Record immediately upon text dispatch
-                        update_queue_status(msg_id, "done")
-                        # Save conversation turns for next message's context
-                        if context_enabled and body.strip():
-                            try:
-                                save_conversation_turn(chat_id, session_name, "user", body.strip(), max_pairs=context_max_pairs)
-                                save_conversation_turn(chat_id, session_name, "assistant", ai_reply, max_pairs=context_max_pairs)
-                            except Exception as save_err:
-                                logging.warning(f"[context] Failed to save turns for {chat_id}: {save_err}")
-                    else:
-                        logging.error(f"Failed to dispatch AI fallback reply for message {msg_id} via session [{session_name}]")
-                        update_queue_status(msg_id, "failed")
                 else:
                     logging.info(f"⚠️ NO RULE MATCHED for message {msg_id} ('{body[:60]}'). AI Master Switch is OFF.")
                     update_queue_status(msg_id, "ignored")
@@ -490,6 +461,80 @@ class DurableQueueProcessor:
 
         except Exception as msg_err:
             logging.error(f"Error processing message {msg_id}: {msg_err}")
+            update_queue_status(msg_id, "failed")
+
+    async def _dispatch_ai_reply(
+        self,
+        msg_id: str,
+        chat_id: str,
+        body: str,
+        is_voice: bool,
+        audio_base64: Optional[str],
+        audio_mime: str,
+        session_name: str,
+        context_enabled: bool,
+        context_max_pairs: int,
+        context_expiry_hours: int,
+        quoted_body: str,
+        quoted_from_me: bool,
+        prior_agent_context: str,
+        saved_user_turn: str,
+    ) -> None:
+        """Generates, guards, sends, and records an AI reply (shared by Exclusive and Hybrid AI modes)."""
+        history = []
+        if context_enabled:
+            try:
+                history = get_conversation_history(
+                    chat_id,
+                    session_name,
+                    max_pairs=context_max_pairs,
+                    max_age_hours=context_expiry_hours,
+                )
+            except Exception as hist_err:
+                logging.warning(f"[context] Failed to load history for {chat_id}: {hist_err}")
+
+        ai_reply = await generate_ai_response(
+            sender_id=chat_id,
+            inbound_body=body or "[Customer sent a voice note]",
+            audio_base64=audio_base64,
+            audio_mime_type=audio_mime,
+            session_name=session_name,
+            conversation_history=history or None,
+            quoted_body=quoted_body or None,
+            quoted_from_me=quoted_from_me,
+            prior_agent_context=prior_agent_context or None,
+        )
+
+        if not ai_reply or not ai_reply.strip():
+            logging.info(f"AI response empty/failsafe for message {msg_id}. Message ignored cleanly.")
+            update_queue_status(msg_id, "ignored")
+            return
+
+        if was_recently_sent_same_message(chat_id, ai_reply, within_minutes=15.0):
+            logging.info(f"🔁 Anti-repetition: Dropped duplicate AI response to {chat_id} ('{ai_reply[:40]}...')")
+            update_queue_status(msg_id, "ignored")
+            return
+
+        allowed, reason = await check_and_apply_rate_limit(chat_id)
+        if not allowed:
+            logging.warning(f"Rate governor blocked AI dispatch for {msg_id}: {reason}")
+            update_queue_status(msg_id, "failed")
+            return
+
+        register_inflight_bot_reply(chat_id, ai_reply)
+        sent_ok = await self.waha_client.send_text(chat_id, ai_reply, session=session_name)
+        if sent_ok:
+            record_reply_timestamp(chat_id)
+            update_queue_status(msg_id, "done")
+            if context_enabled and saved_user_turn:
+                try:
+                    save_conversation_turn(chat_id, session_name, "user", saved_user_turn, max_pairs=context_max_pairs)
+                    save_conversation_turn(chat_id, session_name, "assistant", ai_reply, max_pairs=context_max_pairs)
+                except Exception as save_err:
+                    logging.warning(f"[context] Failed to save turns for {chat_id}: {save_err}")
+        else:
+            clear_inflight_bot_reply(chat_id, ai_reply)
+            logging.error(f"Failed to dispatch AI reply for message {msg_id} via session [{session_name}]")
             update_queue_status(msg_id, "failed")
 
     def stop(self):
