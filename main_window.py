@@ -160,6 +160,7 @@ class MainWindow(QMainWindow):
         WAHALauncher.start_waha_engine(port=port)
 
         client = WAHAClient()
+        client.sync_ignored_labels_sync()
         accounts = db.get_all_accounts()
         for acc in accounts:
             if acc.get("is_enabled", 1) == 1:

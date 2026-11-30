@@ -194,6 +194,8 @@ def init_db():
         ('send_daily_cap', '800'),
         ('ignore_groups', '1'),
         ('ignored_numbers_enabled', '1'),
+        ('ignored_labels_enabled', '1'),
+        ('ignored_label_names', 'Issue'),
         ('autostart_engine', '1'),
         ('cooldown_enabled', '1'),
         ('cooldown_seconds', '30'),
@@ -1069,6 +1071,21 @@ def get_all_excluded_numbers() -> List[Dict[str, Any]]:
     rows = cursor.fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def get_ignored_labels_config() -> Tuple[bool, List[str]]:
+    """Returns (enabled, list_of_label_names) from system_settings."""
+    enabled = get_setting("ignored_labels_enabled", "1") == "1"
+    raw = get_setting("ignored_label_names", "Issue")
+    seen = set()
+    names: List[str] = []
+    for part in re.split(r"[\n,]+", raw or ""):
+        clean = part.strip()
+        low = clean.lower()
+        if clean and low not in seen:
+            seen.add(low)
+            names.append(clean)
+    return enabled, names
 
 def is_number_excluded(sender_chat_id: str, session_name: str = "default") -> bool:
     """

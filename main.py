@@ -67,6 +67,13 @@ def kickstart_all_sessions():
         WAHALauncher.start_waha_engine(port=port)
         time.sleep(2.0)
 
+    # Push saved Ignored WhatsApp Labels config (e.g. 'Issue') to Node gateway before kickstarting sessions
+    try:
+        from waha_client import WAHAClient
+        WAHAClient().sync_ignored_labels_sync()
+    except Exception as lbl_err:
+        logging.debug(f"Startup ignored-labels sync note: {lbl_err}")
+
     accounts = get_all_accounts()
     kickstarted_count = 0
 

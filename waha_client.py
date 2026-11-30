@@ -3,7 +3,7 @@ import os
 import logging
 import httpx
 from typing import Dict, Any, Optional, List
-from database import get_setting
+from database import get_setting, get_ignored_labels_config
 from vault import retrieve_secret
 
 logger = logging.getLogger(__name__)
@@ -160,3 +160,66 @@ class WAHAClient:
         except Exception as e:
             logger.error(f"Exception fetching unread messages from {url}: {e}")
             return []
+
+    def _build_ignored_labels_payload(
+        self,
+        enabled: Optional[bool] = None,
+        labels: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        db_enabled, db_labels = get_ignored_labels_config()
+        return {
+            "enabled": db_enabled if enabled is None else bool(enabled),
+            "labels": db_labels if labels is None else [str(x).strip() for x in labels if str(x).strip()],
+        }
+
+    def sync_ignored_labels_sync(
+        self,
+        enabled: Optional[bool] = None,
+        labels: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Synchronously pushes ignored WhatsApp label configuration to the Node gateway."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/ignored-labels"
+        payload = self._build_ignored_labels_payload(enabled=enabled, labels=labels)
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(url, json=payload, headers=self._get_headers())
+                if resp.status_code == 200:
+                    return resp.json()
+                return {"success": False, "error": f"HTTP {resp.status_code}"}
+        except Exception as e:
+            logger.debug(f"Ignored labels sync skipped/offline ({url}): {e}")
+            return {"success": False, "error": str(e)}
+
+    async def sync_ignored_labels(
+        self,
+        enabled: Optional[bool] = None,
+        labels: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Asynchronously pushes ignored WhatsApp label configuration to the Node gateway."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/ignored-labels"
+        payload = self._build_ignored_labels_payload(enabled=enabled, labels=labels)
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(url, json=payload, headers=self._get_headers())
+                if resp.status_code == 200:
+                    return resp.json()
+                return {"success": False, "error": f"HTTP {resp.status_code}"}
+        except Exception as e:
+            logger.debug(f"Ignored labels async sync skipped/offline ({url}): {e}")
+            return {"success": False, "error": str(e)}
+
+    def get_labels_sync(self, session: str = "default") -> List[Dict[str, Any]]:
+        """Fetches WhatsApp Business labels for a connected session synchronously."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/labels?session={session}"
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.get(url, headers=self._get_headers())
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return data if isinstance(data, list) else []
+        except Exception as e:
+            logger.debug(f"Could not fetch labels for [{session}]: {e}")
+        return []

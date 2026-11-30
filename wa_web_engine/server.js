@@ -5,6 +5,11 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const {
+  normalizeLabelNames,
+  applyIgnoredLabelSyncResult,
+  isChatIgnoredByLabel,
+} = require('./label_filter');
 
 const PORT = process.env.PORT || 3000;
 const WEBHOOK_URL = process.env.WEBHOOK_URL || 'http://127.0.0.1:8000/webhook';
@@ -26,6 +31,149 @@ process.on('unhandledRejection', (reason) => {
 // Map of sessionName -> sessionObj: { name, status, qr, phone, client, error }
 const sessionsMap = new Map();
 const lidToPhoneCache = new Map();
+
+// Global Ignored WhatsApp Labels config synced from Python Settings (defaults to 'issue')
+const ignoredLabelsConfig = {
+  enabled: true,
+  names: normalizeLabelNames(['issue']),
+};
+
+/**
+ * Ensures the browser-to-Node label callback is exposed once per Puppeteer page
+ * and syncs ignored label chat JIDs + attaches event-driven Backbone listeners.
+ */
+async function syncSessionIgnoredLabels(sessionObj, sessionName, attachListeners = false) {
+  if (!sessionObj || !sessionObj.client || !sessionObj.client.pupPage) return 0;
+  const page = sessionObj.client.pupPage;
+  const targetNames = ignoredLabelsConfig.enabled ? Array.from(ignoredLabelsConfig.names) : [];
+
+  try {
+    if (attachListeners && !page.__nexusLabelExposeBound) {
+      page.__nexusLabelExposeBound = true;
+      try {
+        await page.exposeFunction('__nexusOnLabelSync', (payload) => {
+          const count = applyIgnoredLabelSyncResult(sessionObj, payload);
+          console.log(`🏷️ [${sessionName}] Live label update synced: ${count} chat(s) in ignored label(s).`);
+        });
+      } catch (e) {
+        // Ignore if already exposed on this page context
+      }
+    }
+
+    const result = await page.evaluate((names, doAttach) => {
+      window.__nexusTargetIgnoredLabels = Array.isArray(names) ? names : [];
+
+      const collectIgnored = (targetList) => {
+        const out = { matchedLabelIds: [], entries: [] };
+        try {
+          if (!targetList || targetList.length === 0) return out;
+          const targetSet = new Set(targetList.map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+          const col = window.require ? window.require('WAWebCollections') : null;
+          if (!col || !col.Label) return out;
+
+          const matchedIdSet = new Set();
+          const jidSet = new Set();
+          const rawLabels = col.Label.getModelsArray ? col.Label.getModelsArray() : (col.Label.models || col.Label._models || []);
+
+          for (const l of rawLabels) {
+            if (!l) continue;
+            const lName = String(l.name || l.title || '').trim().toLowerCase();
+            if (!targetSet.has(lName)) continue;
+            const lId = String(l.id || (l.id && l.id._serialized) || '').trim();
+            if (lId) matchedIdSet.add(lId);
+
+            const items = l.labelItemCollection
+              ? (l.labelItemCollection.getModelsArray ? l.labelItemCollection.getModelsArray() : (l.labelItemCollection.models || l.labelItemCollection._models || []))
+              : [];
+            for (const item of items) {
+              if (item && item.parentType === 'Chat' && item.parentId) {
+                const jidStr = String(item.parentId).trim();
+                if (jidStr && !jidStr.endsWith('@g.us')) jidSet.add(jidStr);
+              }
+            }
+          }
+
+          // Cross-check Chat.labels in RAM in case a chat updated before labelItemCollection synced
+          if (col.Chat && matchedIdSet.size > 0) {
+            const chats = col.Chat.getModelsArray ? col.Chat.getModelsArray() : (col.Chat.models || col.Chat._models || []);
+            for (const c of chats) {
+              if (!c || !c.id || !Array.isArray(c.labels) || c.labels.length === 0) continue;
+              if (c.labels.some(id => matchedIdSet.has(String(id)))) {
+                const jidStr = c.id._serialized || (c.id.user ? `${c.id.user}@c.us` : String(c.id));
+                if (jidStr && !jidStr.endsWith('@g.us')) jidSet.add(jidStr);
+              }
+            }
+          }
+
+          out.matchedLabelIds = Array.from(matchedIdSet);
+          for (const jid of jidSet) {
+            let phone = '';
+            try {
+              const contact = col.Contact ? col.Contact.get(jid) : null;
+              if (contact && contact.phoneNumber && contact.phoneNumber.user) {
+                phone = String(contact.phoneNumber.user);
+              }
+            } catch (e) {}
+            out.entries.push({ jid, phone });
+          }
+        } catch (e) {}
+        return out;
+      };
+
+      // Expose collector on window so debounced Backbone handlers always read current logic & target names
+      window.__nexusCollectIgnoredLabels = collectIgnored;
+
+      if (doAttach && !window.__nexusLabelSyncBound) {
+        window.__nexusLabelSyncBound = true;
+        try {
+          const col = window.require ? window.require('WAWebCollections') : null;
+          if (col) {
+            let timer = null;
+            const schedulePush = () => {
+              if (timer) clearTimeout(timer);
+              timer = setTimeout(() => {
+                timer = null;
+                try {
+                  if (typeof window.__nexusOnLabelSync === 'function' && typeof window.__nexusCollectIgnoredLabels === 'function') {
+                    window.__nexusOnLabelSync(window.__nexusCollectIgnoredLabels(window.__nexusTargetIgnoredLabels || []));
+                  }
+                } catch (e) {}
+              }, 250);
+            };
+
+            const bindLabelModel = (l) => {
+              if (!l || l.__nexusItemBound) return;
+              l.__nexusItemBound = true;
+              if (l.labelItemCollection && typeof l.labelItemCollection.on === 'function') {
+                l.labelItemCollection.on('add remove reset', schedulePush);
+              }
+            };
+
+            if (col.Chat && typeof col.Chat.on === 'function') {
+              col.Chat.on('change:labels', schedulePush);
+            }
+            if (col.Label && typeof col.Label.on === 'function') {
+              const existing = col.Label.getModelsArray ? col.Label.getModelsArray() : (col.Label.models || []);
+              for (const l of existing) bindLabelModel(l);
+              col.Label.on('add', (l) => {
+                bindLabelModel(l);
+                schedulePush();
+              });
+              col.Label.on('remove change:name', schedulePush);
+            }
+          }
+        } catch (e) {}
+      }
+
+      return collectIgnored(window.__nexusTargetIgnoredLabels);
+    }, targetNames, attachListeners);
+
+    const count = applyIgnoredLabelSyncResult(sessionObj, result);
+    return count;
+  } catch (err) {
+    return 0;
+  }
+}
 
 function setLidCache(cleanLid, val) {
   if (lidToPhoneCache.size >= 5000) {
@@ -410,6 +558,17 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
             sessionObj.archivedChats = new Set(archived.filter(Boolean));
             console.log(`🗂️ [${sessionName}] Pre-cached ${sessionObj.archivedChats.size} archived chats in memory.`);
           }
+
+          // Cache ignored WhatsApp label chats + attach event-driven Backbone listeners (zero polling)
+          const ignCount = await syncSessionIgnoredLabels(sessionObj, sessionName, true);
+          console.log(`🏷️ [${sessionName}] Pre-cached ${ignCount} chat(s) in ignored WhatsApp label(s).`);
+
+          // One-shot delayed sync (+6s) in case Business Label items finish syncing shortly after ready
+          setTimeout(() => {
+            if (sessionObj.client === client && sessionObj.status === 'WORKING') {
+              syncSessionIgnoredLabels(sessionObj, sessionName, false).catch(() => {});
+            }
+          }, 6000);
         }
       } catch (e) {}
     });
@@ -497,6 +656,12 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
         // Skip archived chats completely using in-memory Set (0ms, 0 CPU, eliminates CDP evaluate)
         if (sessionObj.archivedChats && (sessionObj.archivedChats.has(fromJid) || sessionObj.archivedChats.has(toJid))) {
           console.log(`🗂️ [${sessionName}] Skipping message from archived chat: ${fromJid || toJid}`);
+          return;
+        }
+
+        // Fast O(1) RAM check: skip inbound messages & voice notes from ignored WhatsApp labels (e.g. 'Issue')
+        if (!isFromMe && isChatIgnoredByLabel(sessionObj, ignoredLabelsConfig, fromJid, null)) {
+          console.log(`🏷️ [${sessionName}] Skipping message from ignored WhatsApp label chat: ${fromJid}`);
           return;
         }
 
@@ -692,6 +857,12 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           } else {
             // For standard @c.us, senderPhone is directly the user digits of JID (0ms, 0 CDP calls)
             realPhoneNumber = senderIdOnly;
+          }
+
+          // Second O(1) label check using resolved phone number (handles @lid <-> @c.us label storage)
+          if (realPhoneNumber && isChatIgnoredByLabel(sessionObj, ignoredLabelsConfig, fromJid, realPhoneNumber)) {
+            console.log(`🏷️ [${sessionName}] Skipping message from ignored WhatsApp label chat (resolved phone): ${fromJid} -> ${realPhoneNumber}`);
+            return;
           }
 
           const senderPhone = realPhoneNumber || senderIdOnly;
@@ -919,6 +1090,11 @@ app.post('/api/sessions/reload', async (req, res) => {
   try {
     console.log(`♻️ Reloading WhatsApp Web tab for session [${sessionName}] to free in-page JS heap...`);
     await sessionObj.client.pupPage.reload({ waitUntil: 'domcontentloaded' });
+    setTimeout(() => {
+      if (sessionObj && sessionObj.client && sessionObj.status === 'WORKING') {
+        syncSessionIgnoredLabels(sessionObj, sessionName, true).catch(() => {});
+      }
+    }, 5000);
     return res.json({ success: true, message: `Tab reloaded for [${sessionName}]`, session: sessionName });
   } catch (err) {
     console.error(`Failed to reload tab for [${sessionName}]:`, err);
@@ -1134,11 +1310,12 @@ app.get('/api/unread-messages', async (req, res) => {
   }
 
   const allUnread = [];
+  const activeIgnoredLabels = ignoredLabelsConfig.enabled ? Array.from(ignoredLabelsConfig.names) : [];
 
   for (const { name: sName, client, pupPage } of targetSessions) {
     try {
       if (pupPage) {
-        const storeResults = await pupPage.evaluate((cutoff) => {
+        const storeResults = await pupPage.evaluate((cutoff, ignoredNames) => {
           const results = [];
           try {
             const getChatModels = () => {
@@ -1156,6 +1333,34 @@ app.get('/api/unread-messages', async (req, res) => {
               return [];
             };
 
+            // Build ignored label ID & JID sets once inside evaluate (<0.1ms)
+            const ignoredIdSet = new Set();
+            const ignoredJidSet = new Set();
+            if (Array.isArray(ignoredNames) && ignoredNames.length > 0 && typeof window.require === 'function') {
+              try {
+                const col = window.require('WAWebCollections');
+                if (col && col.Label) {
+                  const targetSet = new Set(ignoredNames.map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+                  const rawLabels = col.Label.getModelsArray ? col.Label.getModelsArray() : (col.Label.models || col.Label._models || []);
+                  for (const l of rawLabels) {
+                    if (!l) continue;
+                    const lName = String(l.name || l.title || '').trim().toLowerCase();
+                    if (!targetSet.has(lName)) continue;
+                    const lId = String(l.id || (l.id && l.id._serialized) || '').trim();
+                    if (lId) ignoredIdSet.add(lId);
+                    const items = l.labelItemCollection
+                      ? (l.labelItemCollection.getModelsArray ? l.labelItemCollection.getModelsArray() : (l.labelItemCollection.models || l.labelItemCollection._models || []))
+                      : [];
+                    for (const item of items) {
+                      if (item && item.parentType === 'Chat' && item.parentId) {
+                        ignoredJidSet.add(String(item.parentId).trim());
+                      }
+                    }
+                  }
+                }
+              } catch (e) {}
+            }
+
             const chatList = getChatModels();
 
             for (const c of chatList) {
@@ -1165,6 +1370,10 @@ app.get('/api/unread-messages', async (req, res) => {
 
               // Ignore archived chats completely
               if (c.archive === true || c.isArchived === true || c.archived === true || c.archive === 1) continue;
+
+              // Ignore chats tagged with any ignored WhatsApp label (e.g. 'Issue')
+              if (ignoredJidSet.has(jid)) continue;
+              if (ignoredIdSet.size > 0 && Array.isArray(c.labels) && c.labels.some(id => ignoredIdSet.has(String(id)))) continue;
 
               const unread = Number(c.unreadCount || c.unreadMsgCount || (c.hasUnread ? 1 : 0) || 0);
               const markedUnread = Boolean(c.markedUnread);
@@ -1286,7 +1495,7 @@ app.get('/api/unread-messages', async (req, res) => {
             results.push({ error: e.message });
           }
           return results;
-        }, cutoffTime);
+        }, cutoffTime, activeIgnoredLabels);
 
         if (Array.isArray(storeResults)) {
           for (const item of storeResults) {
@@ -1319,6 +1528,61 @@ app.get('/api/unread-messages', async (req, res) => {
     totalUnread: allUnread.length,
     messages: allUnread
   });
+});
+
+app.get('/api/ignored-labels', (req, res) => {
+  const sessionCounts = {};
+  let totalIgnoredChats = 0;
+  for (const [sName, sObj] of sessionsMap.entries()) {
+    const cnt = sObj && typeof sObj.ignoredLabelChatCount === 'number' ? sObj.ignoredLabelChatCount : 0;
+    sessionCounts[sName] = cnt;
+    totalIgnoredChats += cnt;
+  }
+  res.json({
+    success: true,
+    enabled: ignoredLabelsConfig.enabled,
+    labels: Array.from(ignoredLabelsConfig.names),
+    sessions: sessionCounts,
+    totalIgnoredChats
+  });
+});
+
+app.post('/api/ignored-labels', async (req, res) => {
+  try {
+    const { enabled, labels } = req.body || {};
+    if (typeof enabled === 'boolean') {
+      ignoredLabelsConfig.enabled = enabled;
+    }
+    if (labels !== undefined) {
+      ignoredLabelsConfig.names = normalizeLabelNames(labels);
+    }
+
+    const sessionCounts = {};
+    let totalIgnoredChats = 0;
+    for (const [sName, sObj] of sessionsMap.entries()) {
+      if (sObj && sObj.status === 'WORKING' && sObj.client) {
+        const cnt = await syncSessionIgnoredLabels(sObj, sName, true);
+        sessionCounts[sName] = cnt;
+        totalIgnoredChats += cnt;
+      } else if (sObj) {
+        sObj.ignoredLabelIds = new Set();
+        sObj.ignoredLabelJids = new Set();
+        sObj.ignoredLabelChatCount = 0;
+        sessionCounts[sName] = 0;
+      }
+    }
+
+    console.log(`🏷️ Ignored Labels synced (enabled=${ignoredLabelsConfig.enabled}, labels=[${Array.from(ignoredLabelsConfig.names).join(', ')}], matched=${totalIgnoredChats})`);
+    res.json({
+      success: true,
+      enabled: ignoredLabelsConfig.enabled,
+      labels: Array.from(ignoredLabelsConfig.names),
+      sessions: sessionCounts,
+      totalIgnoredChats
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.get('/api/debug/label', async (req, res) => {

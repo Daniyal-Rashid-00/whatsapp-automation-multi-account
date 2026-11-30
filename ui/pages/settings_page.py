@@ -1,10 +1,11 @@
+import threading
 from urllib.parse import urlparse
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QDoubleSpinBox, QSpinBox,
     QPushButton, QMessageBox, QFrame, QLineEdit, QScrollArea, QTableWidget,
     QTableWidgetItem, QHeaderView, QComboBox
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from database import (
     get_setting, set_setting, get_all_accounts,
     add_excluded_number, remove_excluded_number, get_all_excluded_numbers
@@ -13,11 +14,17 @@ from vault import store_secret, retrieve_secret
 from ui.theme import COLOR_AMBER_ALERT, COLOR_DARK_BG
 from ui.widgets.toggle_switch import ToggleSwitch
 from waha_launcher import WAHALauncher
+from waha_client import WAHAClient
 
 
 class SettingsPage(QWidget):
+    labels_synced_signal = pyqtSignal(dict)
+    wa_labels_loaded_signal = pyqtSignal(list)
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.labels_synced_signal.connect(self._on_labels_synced)
+        self.wa_labels_loaded_signal.connect(self._on_wa_labels_loaded)
 
         # Root layout holding the responsive scroll area
         root_layout = QVBoxLayout(self)
@@ -292,6 +299,130 @@ class SettingsPage(QWidget):
         safety_layout.addWidget(btn_save_safety)
 
         layout.addWidget(card_safety)
+
+        # 3.5 Ignored WhatsApp Labels Card (Auto-Skip Entire WhatsApp Labels like 'Issue')
+        card_lbl_ign = QFrame()
+        card_lbl_ign.setObjectName("cardFrame")
+        lbl_ign_layout = QVBoxLayout(card_lbl_ign)
+        lbl_ign_layout.setContentsMargins(18, 18, 18, 18)
+        lbl_ign_layout.setSpacing(12)
+
+        lbl_ign_hdr = QHBoxLayout()
+        lbl_ign_hdr.setSpacing(14)
+
+        v_li_title = QVBoxLayout()
+        v_li_title.setSpacing(2)
+        lbl_li_t = QLabel("🏷️ Ignored WhatsApp Labels (Auto-Skip)")
+        lbl_li_t.setStyleSheet("font-size: 14px; font-weight: 700; color: #F0F6FC;")
+        v_li_title.addWidget(lbl_li_t)
+
+        lbl_li_sub = QLabel(
+            "Automatically ignore inbound texts, voice notes, and Catch-Up scans from customers tagged with these WhatsApp Business Labels "
+            "across all connected accounts (case-insensitive: ISSUE, Issue, issue)."
+        )
+        lbl_li_sub.setStyleSheet("font-size: 11px; color: #8B949E;")
+        lbl_li_sub.setWordWrap(True)
+        v_li_title.addWidget(lbl_li_sub)
+        lbl_ign_hdr.addLayout(v_li_title, stretch=1)
+
+        v_li_tog = QVBoxLayout()
+        v_li_tog.setSpacing(4)
+        lbl_li_state = QLabel("LABEL FILTER:")
+        lbl_li_state.setStyleSheet("font-weight: 600; font-size: 10px; color: #8B949E;")
+        v_li_tog.addWidget(lbl_li_state, alignment=Qt.AlignmentFlag.AlignRight)
+        self.tog_ignored_labels = ToggleSwitch(checked=True)
+        self.tog_ignored_labels.stateChanged.connect(self._on_ignored_labels_toggle_changed)
+        v_li_tog.addWidget(self.tog_ignored_labels, alignment=Qt.AlignmentFlag.AlignRight)
+        lbl_ign_hdr.addLayout(v_li_tog)
+
+        lbl_ign_layout.addLayout(lbl_ign_hdr)
+
+        div_li = QFrame()
+        div_li.setFixedHeight(1)
+        div_li.setStyleSheet("background-color: #21262D; border: none;")
+        lbl_ign_layout.addWidget(div_li)
+
+        li_input_row = QHBoxLayout()
+        li_input_row.setSpacing(10)
+
+        v_li_inp = QVBoxLayout()
+        v_li_inp.setSpacing(4)
+        lbl_li_cap = QLabel("WHATSAPP LABEL NAMES TO IGNORE (COMMA-SEPARATED):")
+        lbl_li_cap.setStyleSheet("font-weight: 600; font-size: 11px; color: #8B949E;")
+        v_li_inp.addWidget(lbl_li_cap)
+        self.txt_ignored_labels = QLineEdit()
+        self.txt_ignored_labels.setPlaceholderText("e.g. Issue, Complaint, Spam")
+        self.txt_ignored_labels.setStyleSheet("""
+            QLineEdit {
+                background-color: #0D1117;
+                border: 1px solid #30363D;
+                border-radius: 6px;
+                padding: 7px 10px;
+                color: #F0F6FC;
+                font-size: 12px;
+            }
+            QLineEdit:focus { border: 1px solid #3B82F6; }
+        """)
+        v_li_inp.addWidget(self.txt_ignored_labels)
+        li_input_row.addLayout(v_li_inp, stretch=3)
+
+        v_li_pick = QVBoxLayout()
+        v_li_pick.setSpacing(4)
+        lbl_li_pick = QLabel("PICK FROM WHATSAPP (OPTIONAL):")
+        lbl_li_pick.setStyleSheet("font-weight: 600; font-size: 11px; color: #8B949E;")
+        v_li_pick.addWidget(lbl_li_pick)
+        h_pick = QHBoxLayout()
+        h_pick.setSpacing(6)
+        self.cmb_wa_labels = QComboBox()
+        self.cmb_wa_labels.addItem("Click Fetch Labels...", "")
+        self.cmb_wa_labels.setStyleSheet("""
+            QComboBox {
+                background-color: #0D1117;
+                border: 1px solid #30363D;
+                border-radius: 6px;
+                padding: 6px 10px;
+                color: #F0F6FC;
+                font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #161B22;
+                color: #F0F6FC;
+                selection-background-color: #1F6FEB;
+            }
+        """)
+        h_pick.addWidget(self.cmb_wa_labels, stretch=1)
+
+        self.btn_fetch_wa_labels = QPushButton("🔄 Fetch")
+        self.btn_fetch_wa_labels.setObjectName("btnSecondary")
+        self.btn_fetch_wa_labels.setFixedHeight(32)
+        self.btn_fetch_wa_labels.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fetch_wa_labels.clicked.connect(self._fetch_wa_labels_clicked)
+        h_pick.addWidget(self.btn_fetch_wa_labels)
+
+        btn_add_wa_lbl = QPushButton("+ Add")
+        btn_add_wa_lbl.setObjectName("btnSecondary")
+        btn_add_wa_lbl.setFixedHeight(32)
+        btn_add_wa_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add_wa_lbl.clicked.connect(self._add_selected_wa_label_clicked)
+        h_pick.addWidget(btn_add_wa_lbl)
+
+        v_li_pick.addLayout(h_pick)
+        li_input_row.addLayout(v_li_pick, stretch=2)
+
+        btn_save_labels = QPushButton("Save & Sync Labels")
+        btn_save_labels.setObjectName("btnPrimary")
+        btn_save_labels.setFixedHeight(34)
+        btn_save_labels.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_save_labels.clicked.connect(self._save_ignored_labels_clicked)
+        li_input_row.addWidget(btn_save_labels, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        lbl_ign_layout.addLayout(li_input_row)
+
+        self.lbl_ignored_labels_status = QLabel("● Ready — Configured labels sync automatically with connected WhatsApp accounts.")
+        self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #8B949E;")
+        lbl_ign_layout.addWidget(self.lbl_ignored_labels_status)
+
+        layout.addWidget(card_lbl_ign)
 
         # 4. Ignored Numbers / Do Not Automate Frame
         card_ignored = QFrame()
@@ -627,6 +758,90 @@ class SettingsPage(QWidget):
     def _on_ignored_toggle_changed(self, checked: bool):
         set_setting("ignored_numbers_enabled", "1" if checked else "0")
 
+    def _on_ignored_labels_toggle_changed(self, checked: bool):
+        set_setting("ignored_labels_enabled", "1" if checked else "0")
+        self._sync_ignored_labels_async()
+
+    def _save_ignored_labels_clicked(self):
+        set_setting("ignored_labels_enabled", "1" if self.tog_ignored_labels.isChecked() else "0")
+        set_setting("ignored_label_names", self.txt_ignored_labels.text().strip())
+        self.lbl_ignored_labels_status.setText("⏳ Syncing ignored WhatsApp labels with connected accounts...")
+        self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #F59E0B;")
+        self._sync_ignored_labels_async()
+
+    def _sync_ignored_labels_async(self):
+        def worker():
+            res = WAHAClient().sync_ignored_labels_sync()
+            self.labels_synced_signal.emit(res if isinstance(res, dict) else {})
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_labels_synced(self, res: dict):
+        if res.get("success"):
+            cnt = int(res.get("totalIgnoredChats", 0))
+            lbls = res.get("labels", [])
+            if not res.get("enabled", True):
+                self.lbl_ignored_labels_status.setText("⚪ Label Filter is OFF — No chats are being skipped by label.")
+                self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #8B949E;")
+            elif not lbls:
+                self.lbl_ignored_labels_status.setText("● Active — No label names configured yet.")
+                self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #8B949E;")
+            else:
+                self.lbl_ignored_labels_status.setText(
+                    f"🟢 Active — Ignoring {cnt} customer chat(s) in label(s): {', '.join(lbls)}"
+                )
+                self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #22C55E; font-weight: 600;")
+        else:
+            err = res.get("error", "Gateway offline")
+            self.lbl_ignored_labels_status.setText(
+                f"● Saved locally (live sync pending — {err[:45]})"
+            )
+            self.lbl_ignored_labels_status.setStyleSheet("font-size: 11px; color: #8B949E;")
+
+    def _fetch_wa_labels_clicked(self):
+        self.btn_fetch_wa_labels.setEnabled(False)
+        self.btn_fetch_wa_labels.setText("⏳...")
+
+        def worker():
+            client = WAHAClient()
+            seen = {}
+            for acc in get_all_accounts():
+                s_name = acc.get("session_name")
+                if not s_name:
+                    continue
+                for lbl in client.get_labels_sync(s_name):
+                    name = str(lbl.get("name", "")).strip()
+                    if not name:
+                        continue
+                    key = name.lower()
+                    cnt = int(lbl.get("count", 0))
+                    if key not in seen:
+                        seen[key] = {"name": name, "count": cnt}
+                    else:
+                        seen[key]["count"] += cnt
+            self.wa_labels_loaded_signal.emit(list(seen.values()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_wa_labels_loaded(self, labels: list):
+        self.btn_fetch_wa_labels.setEnabled(True)
+        self.btn_fetch_wa_labels.setText("🔄 Fetch")
+        self.cmb_wa_labels.clear()
+        if not labels:
+            self.cmb_wa_labels.addItem("No connected WhatsApp labels found", "")
+            return
+        for item in sorted(labels, key=lambda x: x["name"].lower()):
+            self.cmb_wa_labels.addItem(f"{item['name']} ({item['count']} chats)", item["name"])
+
+    def _add_selected_wa_label_clicked(self):
+        chosen = str(self.cmb_wa_labels.currentData() or "").strip()
+        if not chosen:
+            return
+        existing = [x.strip() for x in self.txt_ignored_labels.text().split(",") if x.strip()]
+        if chosen.lower() not in {x.lower() for x in existing}:
+            existing.append(chosen)
+            self.txt_ignored_labels.setText(", ".join(existing))
+        self._save_ignored_labels_clicked()
+
     def load_settings(self):
         try:
             self.spn_min_delay.setValue(float(get_setting("send_min_delay_seconds", "2.5")))
@@ -667,6 +882,10 @@ class SettingsPage(QWidget):
             pass
 
         self.tog_ignored_numbers.setChecked(get_setting("ignored_numbers_enabled", "1") == "1")
+        self.tog_ignored_labels.blockSignals(True)
+        self.tog_ignored_labels.setChecked(get_setting("ignored_labels_enabled", "1") == "1")
+        self.tog_ignored_labels.blockSignals(False)
+        self.txt_ignored_labels.setText(get_setting("ignored_label_names", "Issue"))
         self._refresh_account_dropdown()
 
     def _save_governor_settings(self):
@@ -696,6 +915,9 @@ class SettingsPage(QWidget):
         set_setting("human_takeover_enabled", "1" if self.tog_takeover.isChecked() else "0")
         set_setting("human_takeover_minutes", str(self.spn_takeover_mins.value()))
         set_setting("ignored_numbers_enabled", "1" if self.tog_ignored_numbers.isChecked() else "0")
+        set_setting("ignored_labels_enabled", "1" if self.tog_ignored_labels.isChecked() else "0")
+        set_setting("ignored_label_names", self.txt_ignored_labels.text().strip())
+        self._sync_ignored_labels_async()
         QMessageBox.information(self, "Configuration Saved", "Automation & Filter controls saved successfully!")
 
     def _launch_waha_action(self):
