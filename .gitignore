@@ -15,9 +15,13 @@ wa_engine/sessions/
 wa_engine/sessions_backup/
 wa_web_engine/sessions/
 wa_web_engine/sessions_backup/
+wa_web_engine/sessions_quarantine/
+sessions_quarantine/
 wa_web_engine/.wwebjs_cache/
 wa_web_engine/.wwebjs_auth/
+wa_web_engine/*.log
 .cache/
+.pre_overhaul_local_backup/
 
 # ── ENVIRONMENT & SECRETS ──
 .env

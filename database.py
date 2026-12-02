@@ -328,88 +328,148 @@ def clear_db():
 # deleted during the CURRENT process lifetime (folder deletion handles cross-restart persistence).
 _deleted_session_names: set = set()
 
+_SESSION_BACKUP_IGNORE_PATTERNS = (
+    "Cache*", "Code Cache*", "GPUCache*", "DawnCache*", "DawnGraphiteCache*",
+    "DawnWebGPUCache*", "ShaderCache*", "Crashpad*", "CacheStorage*",
+    "ScriptCache*", "BrowserMetrics*", "*.tmp", "*.pma",
+    "LOCK", "SingletonLock", "SingletonCookie", "SingletonSocket",
+)
+
+def _is_session_profile_populated(profile_dir: str) -> bool:
+    """Returns True if profile_dir contains an initialized WhatsApp Web IndexedDB store."""
+    idb_current = os.path.join(
+        profile_dir, "Default", "IndexedDB", "https_web.whatsapp.com_0.indexeddb.leveldb", "CURRENT"
+    )
+    return os.path.isfile(idb_current) and os.path.getsize(idb_current) > 0
+
+def _resolve_backup_slot_dir(backup_root: str) -> Optional[str]:
+    """Resolves active A/B backup slot directory, falling back to legacy flat layout."""
+    if not os.path.exists(backup_root):
+        return None
+    pointer = os.path.join(backup_root, "active_slot.json")
+    candidates = []
+    if os.path.isfile(pointer):
+        try:
+            with open(pointer, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            slot = data.get("slot")
+            if slot in ("slot_a", "slot_b"):
+                candidates.append(os.path.join(backup_root, slot))
+                candidates.append(os.path.join(backup_root, "slot_b" if slot == "slot_a" else "slot_a"))
+        except Exception:
+            pass
+    candidates.extend([
+        os.path.join(backup_root, "slot_a"),
+        os.path.join(backup_root, "slot_b"),
+        backup_root,
+    ])
+    for cand in candidates:
+        if _is_session_profile_populated(cand):
+            return cand
+    return None
+
 def backup_session_keys(session_name: str) -> bool:
-    """Creates a fast, lightweight backup copy of vital authentication keys into wa_web_engine/sessions_backup/
-    Excludes volatile browser caches to eliminate startup disk write spikes while ensuring 100% session persistence."""
-    import os
+    """Creates an atomic A/B cold backup copy of vital session stores into wa_web_engine/sessions_backup/."""
     import shutil
     base_dir = os.path.dirname(__file__)
     src_dir = os.path.join(base_dir, "wa_web_engine", "sessions", f"session-{session_name}")
-    dst_dir = os.path.join(base_dir, "wa_web_engine", "sessions_backup", f"session-{session_name}")
+    backup_root = os.path.join(base_dir, "wa_web_engine", "sessions_backup", f"session-{session_name}")
 
-    if not os.path.exists(src_dir):
+    if not _is_session_profile_populated(src_dir):
         return False
 
     try:
-        os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+        os.makedirs(backup_root, exist_ok=True)
+        pointer_path = os.path.join(backup_root, "active_slot.json")
+        current_slot = None
+        if os.path.isfile(pointer_path):
+            try:
+                with open(pointer_path, "r", encoding="utf-8") as f:
+                    current_slot = json.load(f).get("slot")
+            except Exception:
+                pass
+        target_slot = "slot_b" if current_slot == "slot_a" else "slot_a"
+        dst_dir = os.path.join(backup_root, target_slot)
         if os.path.exists(dst_dir):
             shutil.rmtree(dst_dir, ignore_errors=True)
-        # Exclude temporary cache folders and metrics to reduce disk copy load
-        ignore_caches = shutil.ignore_patterns(
-            "Cache*", "Code Cache*", "GPUCache*", "DawnCache*", "ShaderCache*",
-            "Crashpad*", "CacheStorage*", "ScriptCache*", "BrowserMetrics*",
-            "component_crx_cache*", "*.tmp", "*.pma"
-        )
-        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, ignore=ignore_caches)
+
+        ignore_fn = shutil.ignore_patterns(*_SESSION_BACKUP_IGNORE_PATTERNS)
+        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, ignore=ignore_fn)
+        if not _is_session_profile_populated(dst_dir):
+            return False
+
+        tmp_ptr = pointer_path + ".tmp"
+        with open(tmp_ptr, "w", encoding="utf-8") as f:
+            json.dump({"slot": target_slot, "committedAt": int(time.time() * 1000)}, f)
+        os.replace(tmp_ptr, pointer_path)
         return True
     except Exception:
         return False
 
-def restore_session_keys(session_name: str) -> bool:
-    """Restores wa_web_engine/sessions/session-<session_name> from wa_web_engine/sessions_backup/ if missing or corrupted."""
-    import os
+def restore_session_keys(session_name: str, force: bool = False) -> bool:
+    """Restores wa_web_engine/sessions/session-<session_name> from committed A/B backup if missing or damaged."""
     import shutil
     base_dir = os.path.dirname(__file__)
-    src_dir = os.path.join(base_dir, "wa_web_engine", "sessions_backup", f"session-{session_name}")
+    backup_root = os.path.join(base_dir, "wa_web_engine", "sessions_backup", f"session-{session_name}")
     dst_dir = os.path.join(base_dir, "wa_web_engine", "sessions", f"session-{session_name}")
 
-    if not os.path.exists(src_dir):
+    if not force and _is_session_profile_populated(dst_dir):
+        return True
+
+    src_slot = _resolve_backup_slot_dir(backup_root)
+    if not src_slot:
         return False
 
-    if os.path.exists(dst_dir):
-        return True
-
     try:
-        os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
-        ignore_caches = shutil.ignore_patterns(
-            "Cache*", "Code Cache*", "GPUCache*", "DawnCache*", "ShaderCache*",
-            "Crashpad*", "CacheStorage*", "ScriptCache*", "BrowserMetrics*",
-            "component_crx_cache*", "*.tmp", "*.pma"
-        )
-        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True, ignore=ignore_caches)
-        return True
+        os.makedirs(dst_dir, exist_ok=True)
+        for rel_sub in ("Default/IndexedDB", "Default/Local Storage", "Default/WebStorage", "Default/Session Storage"):
+            target_sub = os.path.join(dst_dir, *rel_sub.split("/"))
+            backup_sub = os.path.join(src_slot, *rel_sub.split("/"))
+            if os.path.exists(backup_sub):
+                shutil.rmtree(target_sub, ignore_errors=True)
+        ignore_fn = shutil.ignore_patterns(*_SESSION_BACKUP_IGNORE_PATTERNS)
+        shutil.copytree(src_slot, dst_dir, dirs_exist_ok=True, ignore=ignore_fn)
+        return _is_session_profile_populated(dst_dir)
     except Exception:
         return False
 
-def repair_session_keys_in_place(session_name: str) -> bool:
-    """Restarts the session client cleanly."""
-    return True
+def repair_session_keys_in_place(session_name: str, rollback: bool = False) -> bool:
+    """Repairs Chromium LevelDB session state or restores from A/B cold backup via Node gateway / offline fallback."""
+    try:
+        from waha_client import WAHAClient
+        res = WAHAClient().repair_session_sync(session=session_name, rollback=rollback)
+        if isinstance(res, dict) and res.get("status") == "REPAIRED":
+            return True
+    except Exception:
+        pass
+    return restore_session_keys(session_name, force=bool(rollback))
 
 def sync_session_folders_to_db():
     """
     Startup-only: Auto-discovers authenticated session folders on disk and registers them
     into the DB. Called ONCE at init_db().
     """
-    import os
     base_dir = os.path.dirname(__file__)
 
     sessions_dir = os.path.join(base_dir, "wa_web_engine", "sessions")
     backup_dir = os.path.join(base_dir, "wa_web_engine", "sessions_backup")
 
-    # 1. Restore from backup if primary folder is missing
+    # 1. Restore from backup if primary folder is missing or its IndexedDB was wiped
     if os.path.exists(backup_dir):
         for b_folder in os.listdir(backup_dir):
-            if b_folder in _deleted_session_names:
+            if not b_folder.startswith("session-"):
+                continue
+            session_name = b_folder.replace("session-", "")
+            if b_folder in _deleted_session_names or session_name in _deleted_session_names:
                 continue
             primary_folder = os.path.join(sessions_dir, b_folder)
-            if not os.path.exists(primary_folder):
+            if not _is_session_profile_populated(primary_folder):
                 try:
-                    session_name = b_folder.replace("session-", "")
                     restore_session_keys(session_name)
                 except Exception:
                     pass
 
-    # 2. Auto-register valid session folders that have no DB entry yet
+    # 2. Auto-register valid populated session folders that have no DB entry yet
     if not os.path.exists(sessions_dir):
         return
 
@@ -422,10 +482,12 @@ def sync_session_folders_to_db():
                 continue
 
             session_name = folder.replace("session-", "")
+            if session_name in _deleted_session_names:
+                continue
             cursor.execute("SELECT id, status, phone_number FROM whatsapp_accounts WHERE session_name = ?;", (session_name,))
             row = cursor.fetchone()
 
-            if not row:
+            if not row and _is_session_profile_populated(os.path.join(sessions_dir, folder)):
                 alias = (
                     session_name.replace("account_", "").upper()
                     if session_name.startswith("account_")
@@ -536,12 +598,16 @@ def delete_account(session_name: str):
     conn.commit()
     conn.close()
 
-    # Remove physical session folder & backup folder from disk permanently
+    # Remove physical session folder, backup folder, and any quarantine folders from disk permanently
+    import glob
     base_dir = os.path.dirname(__file__)
     sessions_dir = os.path.join(base_dir, "wa_web_engine", "sessions", f"session-{session_name}")
     backup_dir = os.path.join(base_dir, "wa_web_engine", "sessions_backup", f"session-{session_name}")
+    quarantine_glob = os.path.join(base_dir, "wa_web_engine", "sessions_quarantine", f"session-{session_name}-*")
     _force_remove_directory(sessions_dir)
     _force_remove_directory(backup_dir)
+    for q_path in glob.glob(quarantine_glob):
+        _force_remove_directory(q_path)
 
 # --- System Settings Operations ---
 def get_setting(key: str, default: str = "") -> str:

@@ -46,14 +46,11 @@ def auto_start_engine():
 
 def kickstart_all_sessions():
     """
-    After the engine boots, send a /api/sessions/start request for every account in the DB
-    that has previously been authenticated (has a phone number).
-    This ensures sessions auto-reconnect on restart without user interaction.
-    Runs in a background thread with a short delay to let the engine fully initialize.
+    After the engine boots, syncs enabled sessions and requests sequential startup
+    for every linked account in the DB. The Node engine handles 1-by-1 HDD serialization.
     """
     import time
-    import httpx
-    time.sleep(2.0)
+    time.sleep(1.5)
 
     w_url = get_setting("waha_url", "http://localhost:3000").rstrip("/")
     try:
@@ -62,47 +59,17 @@ def kickstart_all_sessions():
     except Exception:
         port = 3000
 
-    # Ensure engine is up before making requests
     if not WAHALauncher.is_waha_server_running(port=port):
         WAHALauncher.start_waha_engine(port=port)
-        time.sleep(2.0)
+        time.sleep(1.5)
 
-    # Push saved Ignored WhatsApp Labels config (e.g. 'Issue') to Node gateway before kickstarting sessions
     try:
         from waha_client import WAHAClient
-        WAHAClient().sync_ignored_labels_sync()
-    except Exception as lbl_err:
-        logging.debug(f"Startup ignored-labels sync note: {lbl_err}")
-
-    accounts = get_all_accounts()
-    kickstarted_count = 0
-
-    for acc in accounts:
-        session_name = acc["session_name"]
-        phone = acc.get("phone_number", "")
-        is_enabled = acc.get("is_enabled", 1) == 1
-
-        # Only kickstart accounts that were previously linked (have a phone number) and are enabled
-        if not is_enabled or not phone:
-            continue
-
-        # Stagger subsequent account startups by 12 seconds to eliminate disk I/O and CPU collision on 7200 RPM HDD
-        if kickstarted_count > 0:
-            time.sleep(12.0)
-
-        try:
-            resp = httpx.post(
-                f"{w_url}/api/sessions/start",
-                json={"session": session_name, "scan_qr": False},
-                timeout=8.0
-            )
-            if resp.status_code == 200:
-                kickstarted_count += 1
-                logging.info(f"Auto-kickstart sent for session [{session_name}] (phone: {phone})")
-            else:
-                logging.warning(f"Auto-kickstart failed for [{session_name}]: {resp.status_code}")
-        except Exception as e:
-            logging.warning(f"Auto-kickstart request failed for [{session_name}]: {e}")
+        accounts = get_all_accounts()
+        started = WAHAClient().start_enabled_sessions_sync(accounts, require_linked=True)
+        logging.info(f"Auto-kickstart completed: triggered {started} linked session(s) via sequential engine queue.")
+    except Exception as e:
+        logging.warning(f"Auto-kickstart sequence error: {e}")
 
 def main():
     # 1. Initialize SQLite database and WAL mode (also runs sync_session_folders_to_db ONCE)

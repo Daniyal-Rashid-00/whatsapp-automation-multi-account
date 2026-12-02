@@ -112,32 +112,71 @@ class WAHALauncher:
         finally:
             cls._is_launching = False
 
-    @classmethod
-    def stop_waha_engine(cls, port: int = 3000) -> bool:
-        """Stops any running node processes and destroys all browser instances listening on the engine port."""
-        # 1. Non-blocking graceful API shutdown
+    @staticmethod
+    def _get_listening_pids(port: int) -> list:
+        """Returns listening PIDs bound to the gateway port on Windows."""
+        pids = []
+        if os.name != 'nt':
+            return pids
         try:
-            httpx.post(f"http://localhost:{port}/api/shutdown", timeout=0.25)
+            res = subprocess.run(
+                f"netstat -ano | findstr :{port}",
+                capture_output=True,
+                text=True,
+                shell=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            for line in res.stdout.strip().splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and "LISTENING" in parts and parts[1].endswith(f":{port}"):
+                    pid = parts[-1]
+                    if pid.isdigit() and pid not in pids:
+                        pids.append(pid)
+        except Exception:
+            pass
+        return pids
+
+    @classmethod
+    def stop_waha_engine(cls, port: int = 3000, shutdown_wait_sec: float = 10.0) -> bool:
+        """Gracefully stops the Node/Chromium gateway so IndexedDB and cold backups flush before any fallback kill."""
+        was_running = cls.is_waha_server_running(port=port) or bool(cls._get_listening_pids(port))
+
+        # 1. Request graceful shutdown (allows server.js to destroy browsers & write A/B cold snapshots)
+        try:
+            httpx.post(f"http://localhost:{port}/api/shutdown", timeout=2.0)
         except Exception:
             pass
 
-        # 2. Kill node/chromium process tree on Windows immediately
+        # 2. Poll until server exits cleanly before falling back to forced termination
+        if was_running and shutdown_wait_sec > 0:
+            deadline = time.monotonic() + shutdown_wait_sec
+            while time.monotonic() < deadline:
+                if not cls._get_listening_pids(port) and not cls.is_waha_server_running(port=port):
+                    # Brief pause for any final Chromium child exit handles to clear
+                    time.sleep(0.25)
+                    return True
+                time.sleep(0.25)
+
+        # 3. Fallback: kill only hung/orphaned processes if graceful shutdown timed out
         if os.name == 'nt':
-            try:
-                res = subprocess.run(f"netstat -ano | findstr :{port}", capture_output=True, text=True, shell=True)
-                for line in res.stdout.strip().splitlines():
-                    parts = line.split()
-                    if len(parts) >= 5 and "LISTENING" in parts:
-                        pid = parts[-1]
-                        subprocess.run(f"taskkill /F /T /PID {pid}", shell=True, capture_output=True)
-            except Exception:
-                pass
+            for pid in cls._get_listening_pids(port):
+                try:
+                    subprocess.run(
+                        f"taskkill /F /T /PID {pid}",
+                        shell=True,
+                        capture_output=True,
+                        timeout=4,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    )
+                except Exception:
+                    pass
             cls.cleanup_orphaned_chrome_processes()
         return True
 
     @classmethod
     def restart_waha_engine(cls, port: int = 3000) -> Tuple[bool, str]:
-        """Restarts the Baileys gateway engine cleanly."""
+        """Restarts the WhatsApp engine cleanly."""
         cls.stop_waha_engine(port=port)
         time.sleep(1.0)
         return cls.start_waha_engine(port=port)

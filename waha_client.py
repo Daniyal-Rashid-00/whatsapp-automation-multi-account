@@ -30,12 +30,73 @@ class WAHAClient:
         base_url = self._get_base_url()
         url = f"{base_url}/api/sessions/start"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=25.0) as client:
                 resp = await client.post(url, json={"session": session}, headers=self._get_headers())
                 return resp.status_code == 200
         except Exception as e:
             logger.error(f"Failed to start session {session} at {url}: {e}")
             return False
+
+    def sync_enabled_sessions_sync(self, enabled_sessions: List[str]) -> bool:
+        """Informs the Node gateway which session names are currently enabled in SQLite."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/sessions/enabled"
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.post(url, json={"sessions": list(enabled_sessions)}, headers=self._get_headers())
+                return resp.status_code == 200
+        except Exception as e:
+            logger.debug(f"Enabled sessions sync skipped ({url}): {e}")
+            return False
+
+    def repair_session_sync(self, session: str = "default", rollback: bool = False) -> Dict[str, Any]:
+        """Requests live LevelDB repair / A/B backup rollback from the Node gateway."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/sessions/repair"
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(
+                    url,
+                    json={"session": session, "rollback": bool(rollback)},
+                    headers=self._get_headers(),
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+                return {"status": "ERROR", "error": f"HTTP {resp.status_code}"}
+        except Exception as e:
+            return {"status": "ERROR", "error": str(e)}
+
+    def start_enabled_sessions_sync(
+        self,
+        accounts: List[Dict[str, Any]],
+        require_linked: bool = False,
+    ) -> int:
+        """Syncs labels & enabled session filter, then triggers sequential startup for eligible accounts."""
+        self.sync_ignored_labels_sync()
+        eligible = []
+        for acc in accounts:
+            if acc.get("is_enabled", 1) != 1:
+                continue
+            if require_linked and not acc.get("phone_number", ""):
+                continue
+            eligible.append(acc["session_name"])
+
+        self.sync_enabled_sessions_sync(eligible)
+        base_url = self._get_base_url()
+        started = 0
+        for sname in eligible:
+            try:
+                with httpx.Client(timeout=25.0) as client:
+                    resp = client.post(
+                        f"{base_url}/api/sessions/start",
+                        json={"session": sname, "scan_qr": False},
+                        headers=self._get_headers(),
+                    )
+                    if resp.status_code == 200:
+                        started += 1
+            except Exception as e:
+                logger.warning(f"Failed to start session [{sname}]: {e}")
+        return started
 
     async def logout_session(self, session: str = "default") -> bool:
         base_url = self._get_base_url()

@@ -160,14 +160,8 @@ class MainWindow(QMainWindow):
         WAHALauncher.start_waha_engine(port=port)
 
         client = WAHAClient()
-        client.sync_ignored_labels_sync()
         accounts = db.get_all_accounts()
-        for acc in accounts:
-            if acc.get("is_enabled", 1) == 1:
-                try:
-                    asyncio.run(client.start_session(acc["session_name"]))
-                except Exception:
-                    pass
+        client.start_enabled_sessions_sync(accounts, require_linked=False)
 
     def _on_rule_added(self, rule_data: dict):
         db.add_rule(

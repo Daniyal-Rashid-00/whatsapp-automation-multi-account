@@ -329,13 +329,9 @@ class AccountsPage(QWidget):
 
         WAHALauncher.start_waha_engine(port=port)
 
+        from waha_client import WAHAClient
         accounts = db.get_all_accounts()
-        for acc in accounts:
-            if acc.get("is_enabled", 1) == 1:
-                try:
-                    httpx.post(f"{w_url}/api/sessions/start", json={"session": acc["session_name"]}, timeout=5.0)
-                except Exception:
-                    pass
+        WAHAClient().start_enabled_sessions_sync(accounts, require_linked=False)
 
     def _manual_refresh_matrix(self):
         self._last_session_names = []  # Force full table matrix rebuild
@@ -449,17 +445,24 @@ class AccountsPage(QWidget):
 
     def _repair_session_action(self, session_name: str):
         reply = QMessageBox.question(
-            self, "Repair Session Encryption Keys",
-            f"Repair session keys for [{session_name}]?\n\nThis re-syncs Signal encryption keys in-place.\nZero QR code scan needed.",
+            self, "Repair Session Storage",
+            f"Repair Chromium LevelDB storage or restore clean backup for [{session_name}]?\n\n"
+            "This checks/truncates corrupt log tails or rolls back to your latest A/B snapshot without QR scan.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                db.repair_session_keys_in_place(session_name)
-                QMessageBox.information(
-                    self, "Repair Complete",
-                    f"Session [{session_name}] Signal encryption keys repaired in-place!\n\nNo QR scan required. Please restart CyberSolu Auto."
-                )
+                ok = db.repair_session_keys_in_place(session_name)
+                if ok:
+                    QMessageBox.information(
+                        self, "Repair Complete",
+                        f"Session [{session_name}] storage repair & restart triggered!\n\nNo QR scan required."
+                    )
+                else:
+                    QMessageBox.warning(
+                        self, "Repair Incomplete",
+                        f"Could not find an intact local store or A/B backup for [{session_name}]."
+                    )
                 self.refresh_accounts_matrix()
             except Exception as e:
                 QMessageBox.warning(self, "Repair Failed", f"Could not repair session: {e}")
