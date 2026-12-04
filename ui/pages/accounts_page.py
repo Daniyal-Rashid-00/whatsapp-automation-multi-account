@@ -1,7 +1,5 @@
 import logging
-import re
 import threading
-import time
 import httpx
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QTableWidget,
@@ -215,14 +213,6 @@ class AccountsPage(QWidget):
             def make_toggle_handler(sname):
                 def handler(checked: bool):
                     db.toggle_account(sname, 1 if checked else 0)
-                    def _sync_enabled():
-                        try:
-                            accs = db.get_all_accounts()
-                            enabled_list = [a["session_name"] for a in accs if a.get("is_enabled", 1) == 1]
-                            WAHAClient().sync_enabled_sessions_sync(enabled_list)
-                        except Exception:
-                            pass
-                    threading.Thread(target=_sync_enabled, daemon=True).start()
                 return handler
 
             toggle.stateChanged.connect(make_toggle_handler(session_name))
@@ -395,8 +385,7 @@ class AccountsPage(QWidget):
         )
         if ok and alias.strip():
             clean_alias = alias.strip()
-            slug = re.sub(r"[^a-z0-9_]+", "_", clean_alias.lower()).strip("_") or f"acct_{int(time.time())}"
-            session_name = f"account_{slug}"
+            session_name = f"account_{clean_alias.lower().replace(' ', '_')}"
             try:
                 db.add_account(session_name=session_name, account_alias=clean_alias)
                 self._last_session_names = []  # Force table rebuild

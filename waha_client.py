@@ -118,18 +118,17 @@ class WAHAClient:
 
         self.sync_enabled_sessions_sync(eligible)
         base_url = self._get_base_url()
-        client = self._get_sync_client()
         started = 0
         for sname in eligible:
             try:
-                resp = client.post(
-                    f"{base_url}/api/sessions/start",
-                    json={"session": sname, "scan_qr": False},
-                    headers=self._get_headers(),
-                    timeout=25.0,
-                )
-                if resp.status_code == 200:
-                    started += 1
+                with httpx.Client(timeout=25.0) as client:
+                    resp = client.post(
+                        f"{base_url}/api/sessions/start",
+                        json={"session": sname, "scan_qr": False},
+                        headers=self._get_headers(),
+                    )
+                    if resp.status_code == 200:
+                        started += 1
             except Exception as e:
                 logger.warning(f"Failed to start session [{sname}]: {e}")
         return started

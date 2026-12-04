@@ -1,12 +1,11 @@
 import os
-import secrets
 import subprocess
 import shutil
 import logging
 import threading
 import time
 import httpx
-from typing import Dict, Tuple
+from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +13,6 @@ logger = logging.getLogger(__name__)
 class WAHALauncher:
     _is_launching = False
     _is_stopping = False
-    _last_clean_shutdown: Dict[int, float] = {}
     _lifecycle_lock = threading.Lock()
 
     @staticmethod
@@ -60,7 +58,6 @@ class WAHALauncher:
             return True, f"CyberSolu WhatsApp Web Engine already active on http://localhost:{port}!"
 
         with cls._lifecycle_lock:
-            cls._last_clean_shutdown.pop(port, None)
             if cls.is_waha_server_running(port=port):
                 return True, f"CyberSolu WhatsApp Web Engine already active on http://localhost:{port}!"
             if cls._is_launching:
@@ -93,13 +90,10 @@ class WAHALauncher:
             env["PORT"] = str(port)
             try:
                 from database import get_setting
-                from vault import retrieve_secret, store_secret
-                key_ref = get_setting("waha_api_key_ref", "nexus_waha_key") or "nexus_waha_key"
-                api_key = (retrieve_secret(key_ref) or "").strip()
-                if not api_key:
-                    api_key = secrets.token_urlsafe(32)
-                    store_secret(key_ref, api_key)
-                env["WAHA_API_KEY"] = api_key
+                from vault import retrieve_secret
+                api_key = retrieve_secret(get_setting("waha_api_key_ref", "nexus_waha_key")) or ""
+                if api_key.strip():
+                    env["WAHA_API_KEY"] = api_key.strip()
             except Exception:
                 pass
 
@@ -175,13 +169,10 @@ class WAHALauncher:
         return pids
 
     @classmethod
-    def stop_waha_engine(cls, port: int = 3000, shutdown_wait_sec: float = 45.0) -> bool:
+    def stop_waha_engine(cls, port: int = 3000, shutdown_wait_sec: float = 35.0) -> bool:
         """Gracefully stops the Node/Chromium gateway so IndexedDB & async A/B backups flush cleanly."""
         with cls._lifecycle_lock:
             if cls._is_stopping:
-                return True
-            last_done = cls._last_clean_shutdown.get(port, 0.0)
-            if last_done and (time.monotonic() - last_done) < 3.0 and not cls.is_waha_server_running(port=port):
                 return True
             cls._is_stopping = True
 
@@ -227,7 +218,6 @@ class WAHALauncher:
                 cls.cleanup_orphaned_chrome_processes()
             return True
         finally:
-            cls._last_clean_shutdown[port] = time.monotonic()
             cls._is_stopping = False
 
     @classmethod
