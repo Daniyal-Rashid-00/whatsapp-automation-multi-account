@@ -20,11 +20,13 @@ from waha_client import WAHAClient
 class SettingsPage(QWidget):
     labels_synced_signal = pyqtSignal(dict)
     wa_labels_loaded_signal = pyqtSignal(list)
+    gateway_launched_signal = pyqtSignal(bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.labels_synced_signal.connect(self._on_labels_synced)
         self.wa_labels_loaded_signal.connect(self._on_wa_labels_loaded)
+        self.gateway_launched_signal.connect(self._on_gateway_launched)
 
         # Root layout holding the responsive scroll area
         root_layout = QVBoxLayout(self)
@@ -169,10 +171,10 @@ class SettingsPage(QWidget):
         btn_save_waha.clicked.connect(self._save_waha_settings)
         row_waha.addWidget(btn_save_waha)
 
-        btn_launch = QPushButton("▶ Launch Engine Process")
-        btn_launch.setObjectName("btnSecondary")
-        btn_launch.clicked.connect(self._launch_waha_action)
-        row_waha.addWidget(btn_launch)
+        self.btn_launch = QPushButton("▶ Launch Engine Process")
+        self.btn_launch.setObjectName("btnSecondary")
+        self.btn_launch.clicked.connect(self._launch_waha_action)
+        row_waha.addWidget(self.btn_launch)
 
         waha_layout.addLayout(row_waha)
         layout.addWidget(card_waha)
@@ -933,8 +935,29 @@ class SettingsPage(QWidget):
         except Exception:
             target_port = 3000
 
-        success, message = WAHALauncher.start_waha_engine(port=target_port)
+        self.btn_launch.setEnabled(False)
+        self.btn_launch.setText("⏳ Launching...")
+
+        def worker():
+            try:
+                ok, msg = WAHALauncher.start_waha_engine(port=target_port)
+            except Exception as e:
+                ok, msg = False, str(e)
+            self.gateway_launched_signal.emit(bool(ok), str(msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_gateway_launched(self, success: bool, message: str):
+        self.btn_launch.setEnabled(True)
+        self.btn_launch.setText("▶ Launch Engine Process")
         if success:
+            try:
+                if not self.txt_waha_key.text().strip():
+                    wkey = retrieve_secret(get_setting("waha_api_key_ref", "nexus_waha_key")) or ""
+                    if wkey:
+                        self.txt_waha_key.setText(wkey)
+            except Exception:
+                pass
             QMessageBox.information(self, "Gateway Manager", message)
         else:
             QMessageBox.warning(

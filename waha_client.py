@@ -118,20 +118,35 @@ class WAHAClient:
 
         self.sync_enabled_sessions_sync(eligible)
         base_url = self._get_base_url()
+        client = self._get_sync_client()
         started = 0
         for sname in eligible:
             try:
-                with httpx.Client(timeout=25.0) as client:
-                    resp = client.post(
-                        f"{base_url}/api/sessions/start",
-                        json={"session": sname, "scan_qr": False},
-                        headers=self._get_headers(),
-                    )
-                    if resp.status_code == 200:
-                        started += 1
+                resp = client.post(
+                    f"{base_url}/api/sessions/start",
+                    json={"session": sname, "scan_qr": False},
+                    headers=self._get_headers(),
+                    timeout=25.0,
+                )
+                if resp.status_code == 200:
+                    started += 1
             except Exception as e:
                 logger.warning(f"Failed to start session [{sname}]: {e}")
         return started
+
+    def get_sessions_sync(self) -> List[Dict[str, Any]]:
+        """Fetches live session states from the local Node gateway."""
+        base_url = self._get_base_url()
+        url = f"{base_url}/api/sessions"
+        try:
+            client = self._get_sync_client()
+            resp = client.get(url, headers=self._get_headers(), timeout=5.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, list) else []
+        except Exception as e:
+            logger.debug(f"Live session list fetch skipped ({url}): {e}")
+        return []
 
     async def send_text(self, chat_id: str, text: str, session: str = "default") -> bool:
         base_url = self._get_base_url()

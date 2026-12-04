@@ -16,12 +16,14 @@ from waha_client import WAHAClient
 class UnreadCatchUpPage(QWidget):
     scan_finished_signal = pyqtSignal(list, str)
     item_status_updated_signal = pyqtSignal(int, str, str)
+    enqueue_finished_signal = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
         self.scan_finished_signal.connect(self._on_scan_finished)
         self.item_status_updated_signal.connect(self._on_item_status_updated)
+        self.enqueue_finished_signal.connect(self._on_enqueue_finished)
 
         self._messages = []
         self._selected_indices = set()
@@ -376,47 +378,53 @@ class UnreadCatchUpPage(QWidget):
         self.btn_start.setEnabled(False)
         self.btn_scan.setEnabled(False)
         self.pbar.setVisible(True)
-        self.pbar.setRange(0, len(selected_msgs))
-        self.pbar.setValue(0)
-        self.lbl_prog_status.setText(f"🚀 Processing {len(selected_msgs)} catch-up replies safely through Send-Rate Governor...")
+        self.pbar.setRange(0, 0)
+        self.lbl_prog_status.setText(f"🚀 Queueing {len(selected_msgs)} catch-up replies safely through Send-Rate Governor...")
 
-        enqueued_count = 0
-        for i, m in enumerate(selected_msgs):
-            msg_id = m.get("messageId") or f"CATCHUP_{int(datetime.now().timestamp())}_{i}"
-            chat_id = m.get("chatId", "")
-            body = m.get("body", "")
-            session_name = m.get("session", "default")
+        def worker():
+            enqueued_count = 0
+            for i, m in enumerate(selected_msgs):
+                msg_id = m.get("messageId") or f"CATCHUP_{int(datetime.now().timestamp())}_{i}"
+                chat_id = m.get("chatId", "")
+                body = m.get("body", "")
+                session_name = m.get("session", "default")
 
-            if not chat_id:
-                continue
+                if not chat_id:
+                    continue
 
-            raw_payload = json.dumps({
-                "event": "message",
-                "session": session_name,
-                "payload": {
-                    "id": msg_id,
-                    "from": chat_id,
-                    "body": body,
-                    "quotedBody": m.get("quotedBody"),
-                    "quotedFromMe": m.get("quotedFromMe", False),
-                    "priorAgentContext": m.get("priorAgentContext"),
-                    "fromMe": False,
-                    "name": m.get("customerName", ""),
-                    "timestamp": m.get("timestamp")
-                }
-            })
+                raw_payload = json.dumps({
+                    "event": "message",
+                    "session": session_name,
+                    "payload": {
+                        "id": msg_id,
+                        "from": chat_id,
+                        "body": body,
+                        "quotedBody": m.get("quotedBody"),
+                        "quotedFromMe": m.get("quotedFromMe", False),
+                        "priorAgentContext": m.get("priorAgentContext"),
+                        "fromMe": False,
+                        "name": m.get("customerName", ""),
+                        "timestamp": m.get("timestamp")
+                    }
+                })
 
-            # Check duplicate / already processed
-            if not db.is_message_duplicate(msg_id):
-                db.enqueue_inbound_message(
-                    message_id=msg_id,
-                    chat_id=chat_id,
-                    body=body,
-                    raw_payload=raw_payload,
-                    session_name=session_name
-                )
-                enqueued_count += 1
+                try:
+                    if not db.is_message_duplicate(msg_id):
+                        db.enqueue_inbound_message(
+                            message_id=msg_id,
+                            chat_id=chat_id,
+                            body=body,
+                            raw_payload=raw_payload,
+                            session_name=session_name
+                        )
+                        enqueued_count += 1
+                except Exception:
+                    pass
+            self.enqueue_finished_signal.emit(enqueued_count)
 
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_enqueue_finished(self, enqueued_count: int):
         # Notify Durable Queue Processor
         win = self.window()
         if win and hasattr(win, "queue_processor") and win.queue_processor:
@@ -433,6 +441,7 @@ class UnreadCatchUpPage(QWidget):
         self.btn_scan.setEnabled(True)
         self._update_counts()
         self.pbar.setVisible(False)
+        self.pbar.setRange(0, 100)
         self.lbl_prog_status.setText(f"● {enqueued_count} Inquiries enqueued and being processed safely")
         self.lbl_prog_status.setStyleSheet("color: #22C55E; font-weight: 700;")
 

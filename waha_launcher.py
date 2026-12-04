@@ -1,11 +1,12 @@
 import os
+import secrets
 import subprocess
 import shutil
 import logging
 import threading
 import time
 import httpx
-from typing import Tuple
+from typing import Dict, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 class WAHALauncher:
     _is_launching = False
     _is_stopping = False
+    _last_clean_shutdown: Dict[int, float] = {}
     _lifecycle_lock = threading.Lock()
 
     @staticmethod
@@ -58,6 +60,7 @@ class WAHALauncher:
             return True, f"CyberSolu WhatsApp Web Engine already active on http://localhost:{port}!"
 
         with cls._lifecycle_lock:
+            cls._last_clean_shutdown.pop(port, None)
             if cls.is_waha_server_running(port=port):
                 return True, f"CyberSolu WhatsApp Web Engine already active on http://localhost:{port}!"
             if cls._is_launching:
@@ -90,10 +93,13 @@ class WAHALauncher:
             env["PORT"] = str(port)
             try:
                 from database import get_setting
-                from vault import retrieve_secret
-                api_key = retrieve_secret(get_setting("waha_api_key_ref", "nexus_waha_key")) or ""
-                if api_key.strip():
-                    env["WAHA_API_KEY"] = api_key.strip()
+                from vault import retrieve_secret, store_secret
+                key_ref = get_setting("waha_api_key_ref", "nexus_waha_key") or "nexus_waha_key"
+                api_key = (retrieve_secret(key_ref) or "").strip()
+                if not api_key:
+                    api_key = secrets.token_urlsafe(32)
+                    store_secret(key_ref, api_key)
+                env["WAHA_API_KEY"] = api_key
             except Exception:
                 pass
 
@@ -103,7 +109,7 @@ class WAHALauncher:
             if os.name == 'nt':
                 creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
 
-            # Persist Node/Chromium gateway logs cleanly instead of dropping DETACHED_PROCESS output
+            # Persist Node/Chromium gateway logs cleanly; failed rotation never drops logging to DEVNULL
             log_path = os.path.join(wa_engine_dir, "engine.log")
             try:
                 if os.path.isfile(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
@@ -111,8 +117,12 @@ class WAHALauncher:
                     if os.path.exists(prev_log):
                         os.remove(prev_log)
                     os.replace(log_path, prev_log)
+            except Exception as rot_err:
+                logger.warning(f"Could not rotate engine.log (continuing append): {rot_err}")
+            try:
                 log_handle = open(log_path, "a", encoding="utf-8", errors="replace")
-            except Exception:
+            except Exception as open_err:
+                logger.warning(f"Could not open engine.log for writing: {open_err}")
                 log_handle = subprocess.DEVNULL
 
             try:
@@ -169,10 +179,13 @@ class WAHALauncher:
         return pids
 
     @classmethod
-    def stop_waha_engine(cls, port: int = 3000, shutdown_wait_sec: float = 35.0) -> bool:
+    def stop_waha_engine(cls, port: int = 3000, shutdown_wait_sec: float = 45.0) -> bool:
         """Gracefully stops the Node/Chromium gateway so IndexedDB & async A/B backups flush cleanly."""
         with cls._lifecycle_lock:
             if cls._is_stopping:
+                return True
+            last_done = cls._last_clean_shutdown.get(port, 0.0)
+            if last_done and (time.monotonic() - last_done) < 3.0 and not cls.is_waha_server_running(port=port):
                 return True
             cls._is_stopping = True
 
@@ -197,10 +210,10 @@ class WAHALauncher:
             if was_running and shutdown_wait_sec > 0:
                 deadline = time.monotonic() + shutdown_wait_sec
                 while time.monotonic() < deadline:
-                    if not cls._get_listening_pids(port) and not cls.is_waha_server_running(port=port):
+                    if not cls.is_waha_server_running(port=port) and not cls._get_listening_pids(port):
                         time.sleep(0.25)
                         return True
-                    time.sleep(0.25)
+                    time.sleep(0.75)
 
             # Fallback: force-kill ONLY if graceful exit exceeded shutdown_wait_sec
             if os.name == 'nt':
@@ -218,6 +231,7 @@ class WAHALauncher:
                 cls.cleanup_orphaned_chrome_processes()
             return True
         finally:
+            cls._last_clean_shutdown[port] = time.monotonic()
             cls._is_stopping = False
 
     @classmethod

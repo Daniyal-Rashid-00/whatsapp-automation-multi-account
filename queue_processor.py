@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from typing import Optional, Dict, Any, List, Set
 
@@ -114,34 +115,41 @@ class SettingsCache:
     """Thread-safe in-memory cache for SQLite system settings with 3-second TTL."""
     def __init__(self, ttl_seconds: float = 3.0):
         self.ttl = ttl_seconds
+        self._lock = threading.Lock()
         self._cache: Dict[str, str] = {}
         self._last_fetch = 0.0
 
     def is_stale(self) -> bool:
-        return (time.time() - self._last_fetch) > self.ttl
+        with self._lock:
+            return (time.time() - self._last_fetch) > self.ttl
 
     def get(self, key: str, default: str = "") -> str:
         if self.is_stale():
             self._refresh()
-        return self._cache.get(key, default)
+        with self._lock:
+            return self._cache.get(key, default)
 
     async def aget(self, key: str, default: str = "") -> str:
         if self.is_stale():
             await asyncio.to_thread(self._refresh)
-        return self._cache.get(key, default)
+        with self._lock:
+            return self._cache.get(key, default)
 
     def invalidate(self):
-        self._last_fetch = 0.0
-        self._cache.clear()
+        with self._lock:
+            self._last_fetch = 0.0
+            self._cache.clear()
 
     def _refresh(self):
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT setting_key, setting_val FROM system_settings;")
-            self._cache = {row[0]: row[1] for row in cursor.fetchall()}
+            fresh = {row[0]: row[1] for row in cursor.fetchall()}
             conn.close()
-            self._last_fetch = time.time()
+            with self._lock:
+                self._cache = fresh
+                self._last_fetch = time.time()
         except Exception:
             pass
 

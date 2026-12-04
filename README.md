@@ -10,7 +10,7 @@
   <a href="https://pypi.org/project/PyQt6/"><img src="https://img.shields.io/badge/UI-PyQt6%20Desktop-41CD52?style=flat-square&logo=qt&logoColor=white" alt="PyQt6"/></a>
   <a href="https://deepmind.google/technologies/gemini/"><img src="https://img.shields.io/badge/AI%20Engine-Gemini%20%7C%20Groq%20%7C%20OpenRouter-8E75B2?style=flat-square&logo=google&logoColor=white" alt="AI Cascade"/></a>
   <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL"/></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-73%20Passing-2ea44f?style=flat-square" alt="73 Passing Tests"/></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-76%20Passing-2ea44f?style=flat-square" alt="76 Passing Tests"/></a>
 </p>
 
 ---
@@ -19,7 +19,7 @@
 
 **CyberSolu Auto** is a local-first **Multi-Account WhatsApp Automation and Customer Support CRM** built for e-commerce teams and customer support desks.
 
-It connects a **PyQt6 (Python)** desktop GUI and **FastAPI (`127.0.0.1:8000`)** ingestion/worker pipeline to an embedded **Node.js + Puppeteer / `whatsapp-web.js` Gateway (`localhost:3000`, `wa_web_engine/`)**, supporting:
+It connects a **PyQt6 (Python)** desktop GUI and **FastAPI (`127.0.0.1:8000`)** ingestion/worker pipeline to an embedded **Node.js + Puppeteer / `whatsapp-web.js` Gateway (`127.0.0.1:3000` / `::1:3000`, `wa_web_engine/`)**, supporting:
 
 * Real-time inbound and outbound event ingestion via local FastAPI webhook (`POST /webhook`).
 * Durable SQLite `WAL` message queue (`nexus_automata.db`) dispatched via `asyncio.Event` wakeups (`4` concurrent workers) with `asyncio.to_thread(...)` non-blocking database access.
@@ -82,7 +82,10 @@ flowchart TD
 * **Cold A/B Session Backups & Recovery (`session_resilience.js`)**:
   * Asynchronous `fs.promises` backups with `setImmediate` yields mirror critical Chrome identity state (`Default/Local Storage`, `Default/IndexedDB`, `Default/Service Worker/Database`, `Local State`, etc.) while skipping disposable multi-file `Service Worker/CacheStorage` blobs.
   * `shouldRunPreLaunchColdBackup(backupBaseDir, sessionName, maxAgeMs = 2h)` skips redundant 100+ MB pre-launch cold backups when a verified healthy backup already exists within the last 2 hours.
-  * `ResilientLocalAuth` guards against transient WhatsApp/IndexedDB logout races, allows `1` startup timeout retry (`4000ms`) and `2` transient frame-detach retries (`2500ms`) after tearing down orphaned browsers, and injects default WhatsApp Web Dark Mode (`theme="dark"`, `system-theme-mode="false"`) on newly created profiles only.
+  * `ResilientLocalAuth` guards against transient WhatsApp/IndexedDB logout races, checks native IndexedDB health via `validateAndRepairSessionProfile` (including 0-byte/zero-tail `.ldb` detection) before considering a cold-backup rollback on `LOGOUT`, uses `authTimeoutMs: 90000`, retries transient launch/socket races cleanly, sets `defaultViewport: null`, and injects default WhatsApp Web Dark Mode (`theme="dark"`, `system-theme-mode="false"`) on newly created profiles only.
+* **Loopback-Only Gateway & DPAPI Secret Storage**:
+  * `wa_web_engine/server.js` binds dual loopback (`127.0.0.1` + `::1`, closing `0.0.0.0`/`::` LAN exposure without Windows `localhost` IPv6 stalls), restricts CORS to localhost origins, auto-provisions a strong `WAHA_API_KEY` via [waha_launcher.py](waha_launcher.py) when unset, disables arbitrary raw `filePath` local reads on `/api/sendFile`, and hides stack traces in `500` responses.
+  * [vault.py](vault.py) caches secrets thread-safely and encrypts SQLite fallback secrets (`vault_*`) using Windows DPAPI (`CryptProtectData`, `dpapi:` prefix) whenever OS `keyring` is unavailable, while `MainWindow.closeEvent` preserves today's `send_log` entries and `reset_session_queue_on_startup()` keeps `message_dedup` hashes for 48 hours and `send_log` for 7 days.
 
 ### 2. 3-Tier Text AI Cascade (`ai_engine.py`, `ai_key_pool.py`)
 * **Tier 1 — Google Gemini**: Up to 3 key slots (`nexus_ai_key`, `_2`, `_3`, default `gemini-3.5-flash-lite`) with round-robin selection (trying each key at most once per request), enforcing `response_mime_type: "application/json"` and `response_schema`, `max_output_tokens: 1024`, and `build_gemini_contents()` strict alternating `user` $\rightarrow$ `model` turns.
@@ -151,7 +154,7 @@ whatsapp_auto/
 ├── docs/
 │   └── PRE_OVERHAUL_AUDIT_CONTEXT.md   # Pre-overhaul baseline & rollback instructions (tag backup/pre-overhaul-2026-12-02)
 │
-├── tests/                          # 73 automated tests across 14 test modules
+├── tests/                          # 76 automated tests across 14 test modules
 │   ├── conftest.py
 │   ├── test_ai_json_leak_prevention.py
 │   ├── test_ai_settings_sync.py
@@ -209,7 +212,7 @@ node --check wa_web_engine/session_resilience.js
 node --check wa_web_engine/server.js
 node --check wa_web_engine/label_filter.js
 
-# Full Python unit & integration suite (73 tests)
+# Full Python unit & integration suite (76 tests)
 python -m pytest -v -p no:cacheprovider
 ```
 

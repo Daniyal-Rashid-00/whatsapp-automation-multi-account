@@ -284,18 +284,16 @@ def cleanup_stale_records():
 
 def reset_session_queue_on_startup():
     """
-    Clears past inbound queue items and message dedup hashes so that
-    the software starts with 0 stale messages queued, while retaining recent
-    send_log rows (pruning only >2 days old) so per-account daily rate caps
-    remain accurate across restarts.
-    Also auto-cleans stale context history, cooldowns, and takeover records.
+    Clears stale non-done inbound queue items on startup while retaining recent
+    message_dedup hashes (2 days) and send_log rows (7 days) so quick restarts
+    neither double-reply within the 5-minute cutoff nor lose daily rate caps.
     """
     cleanup_stale_records()
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM inbound_queue;")
-    cursor.execute("DELETE FROM message_dedup;")
-    cursor.execute("DELETE FROM send_log WHERE datetime(sent_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM inbound_queue WHERE status != 'done' OR datetime(received_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM message_dedup WHERE datetime(first_seen_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM send_log WHERE datetime(sent_at) < datetime('now', '-7 days', 'localtime');")
     conn.commit()
     conn.close()
 
@@ -303,12 +301,13 @@ def recover_dangling_queue_items():
     """Recovers any items left in 'processing' state back to 'pending' (legacy alias)."""
     reset_session_queue_on_startup()
 
-def clear_activity_logs():
-    """Clear past activity logs (inbound queue and send logs)."""
+def clear_activity_logs(preserve_send_log: bool = False):
+    """Clear past inbound queue activity logs (and optionally send_log)."""
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM inbound_queue;")
-    cursor.execute("DELETE FROM send_log;")
+    if not preserve_send_log:
+        cursor.execute("DELETE FROM send_log;")
     conn.commit()
     conn.close()
 
@@ -403,9 +402,19 @@ def backup_session_keys(session_name: str) -> bool:
         if not _is_session_profile_populated(dst_dir):
             return False
 
+        idb_root = os.path.join(src_dir, "Default", "IndexedDB")
+        idb_bytes = 0
+        if os.path.isdir(idb_root):
+            for r_dir, _, f_names in os.walk(idb_root):
+                for fn in f_names:
+                    try:
+                        idb_bytes += os.path.getsize(os.path.join(r_dir, fn))
+                    except Exception:
+                        pass
+
         tmp_ptr = pointer_path + ".tmp"
         with open(tmp_ptr, "w", encoding="utf-8") as f:
-            json.dump({"slot": target_slot, "committedAt": int(time.time() * 1000)}, f)
+            json.dump({"slot": target_slot, "committedAt": int(time.time() * 1000), "indexedDbBytes": idb_bytes}, f)
         os.replace(tmp_ptr, pointer_path)
         return True
     except Exception:
@@ -427,7 +436,14 @@ def restore_session_keys(session_name: str, force: bool = False) -> bool:
 
     try:
         os.makedirs(dst_dir, exist_ok=True)
-        for rel_sub in ("Default/IndexedDB", "Default/Local Storage", "Default/WebStorage", "Default/Session Storage"):
+        for rel_sub in (
+            "Default/IndexedDB",
+            "Default/Local Storage",
+            "Default/WebStorage",
+            "Default/Session Storage",
+            "Default/Network",
+            "Default/Service Worker/Database",
+        ):
             target_sub = os.path.join(dst_dir, *rel_sub.split("/"))
             backup_sub = os.path.join(src_slot, *rel_sub.split("/"))
             if os.path.exists(backup_sub):
@@ -445,6 +461,14 @@ def repair_session_keys_in_place(session_name: str, rollback: bool = False) -> b
         res = WAHAClient().repair_session_sync(session=session_name, rollback=rollback)
         if isinstance(res, dict) and res.get("status") == "REPAIRED":
             return True
+    except Exception:
+        pass
+    try:
+        from urllib.parse import urlparse
+        from waha_launcher import WAHALauncher
+        port = urlparse(get_setting("waha_url", "http://localhost:3000")).port or 3000
+        if WAHALauncher.is_waha_server_running(port=port):
+            return False
     except Exception:
         pass
     return restore_session_keys(session_name, force=bool(rollback))
@@ -592,7 +616,7 @@ def _force_remove_directory(dir_path: str):
             except Exception:
                 pass
 
-def delete_account(session_name: str):
+def delete_account(session_name: str, delete_files: bool = True):
     import os
     _deleted_session_names.add(session_name)
     conn = get_db_connection()
@@ -602,6 +626,9 @@ def delete_account(session_name: str):
     cursor.execute("UPDATE inbound_queue SET status = 'ignored' WHERE session_name = ? AND status = 'pending';", (session_name,))
     conn.commit()
     conn.close()
+
+    if not delete_files:
+        return
 
     # Remove physical session folder, backup folder, and any quarantine folders from disk permanently
     import glob
@@ -624,18 +651,26 @@ def get_setting(key: str, default: str = "") -> str:
     return row['setting_val'] if row else default
 
 def set_setting(key: str, val: str):
+    global _ignored_numbers_enabled
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("INSERT INTO system_settings (setting_key, setting_val) VALUES (?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_val = ?;", (key, val, val))
     conn.commit()
     conn.close()
+    if key == "ignored_numbers_enabled":
+        with _excluded_lock:
+            _ignored_numbers_enabled = (str(val) == "1")
 
 def delete_setting(key: str):
+    global _ignored_numbers_enabled
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM system_settings WHERE setting_key = ?;", (key,))
     conn.commit()
     conn.close()
+    if key == "ignored_numbers_enabled":
+        with _excluded_lock:
+            _ignored_numbers_enabled = True
 
 def get_all_settings() -> Dict[str, str]:
     conn = get_db_connection()
@@ -1023,6 +1058,7 @@ def is_human_takeover_active(chat_id: str) -> bool:
 _excluded_lock = threading.Lock()
 _excluded_cache: Dict[str, set] = {}
 _lid_to_phone_map: Dict[str, str] = {}
+_ignored_numbers_enabled: bool = True
 
 def normalize_phone_number(phone: str) -> str:
     """
@@ -1072,8 +1108,8 @@ def get_phone_for_lid(lid: str) -> Optional[str]:
         return _lid_to_phone_map.get(lid_digits)
 
 def reload_excluded_numbers_cache():
-    """Reloads the in-memory cache of excluded numbers and LID mappings from DB for O(1) matching."""
-    global _excluded_cache, _lid_to_phone_map
+    """Reloads the in-memory cache of excluded numbers, toggle flag, and LID mappings from DB for O(1) matching."""
+    global _excluded_cache, _lid_to_phone_map, _ignored_numbers_enabled
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -1097,11 +1133,21 @@ def reload_excluded_numbers_cache():
         except Exception:
             pass
 
+        enabled_flag = True
+        try:
+            cursor.execute("SELECT setting_val FROM system_settings WHERE setting_key = 'ignored_numbers_enabled';")
+            srow = cursor.fetchone()
+            if srow is not None:
+                enabled_flag = (str(srow["setting_val"]) == "1")
+        except Exception:
+            pass
+
         conn.close()
 
         with _excluded_lock:
             _excluded_cache = new_cache
             _lid_to_phone_map = new_lid_map
+            _ignored_numbers_enabled = enabled_flag
     except Exception:
         pass
 
@@ -1176,19 +1222,19 @@ def get_ignored_labels_config() -> Tuple[bool, List[str]]:
 
 def is_number_excluded(sender_chat_id: str, session_name: str = "default") -> bool:
     """
-    Sub-millisecond (0.001 ms) in-memory check to verify if sender is in the exclusion list.
+    Sub-millisecond (0.001 ms) zero-SQLite in-memory check to verify if sender is in the exclusion list.
     Checks direct normalized digits (phone or LID) AND resolves known LID to phone mappings.
     Returns True if sender is excluded globally ('ALL') or for this specific session_name.
     """
     try:
-        if get_setting("ignored_numbers_enabled", "1") != "1":
-            return False
-
         digits = normalize_phone_number(sender_chat_id)
         if not digits:
             return False
 
         with _excluded_lock:
+            if not _ignored_numbers_enabled:
+                return False
+
             # 1. Direct match on normalized digits (phone or LID)
             targets = _excluded_cache.get(digits)
             if targets and ("ALL" in targets or session_name in targets):

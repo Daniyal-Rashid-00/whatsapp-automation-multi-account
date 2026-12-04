@@ -276,6 +276,7 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
 
           console.log(JSON.stringify({{
             protocolTimeout: popts.protocolTimeout,
+            defaultViewport: popts.defaultViewport,
             ignoreDefaultArgs: popts.ignoreDefaultArgs,
             args: popts.args,
             freshTheme,
@@ -291,6 +292,7 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
         """
     )
     assert res["protocolTimeout"] == 420000
+    assert res["defaultViewport"] is None
     assert "--enable-automation" in res["ignoreDefaultArgs"]
     assert "--disable-hang-monitor" in res["ignoreDefaultArgs"]
     assert "--disable-background-networking" not in res["ignoreDefaultArgs"]
@@ -472,3 +474,55 @@ def test_waha_client_start_enabled_sessions_sync(tmp_path, monkeypatch):
     assert ("http://localhost:3001/api/sessions/enabled", {"sessions": ["account_hg"]}) in posted
     assert ("http://localhost:3001/api/sessions/start", {"session": "account_hg", "scan_qr": False}) in posted
     assert all(p[1].get("session") != "account_off" for p in posted if isinstance(p[1], dict))
+
+
+def test_node_zero_byte_ldb_rejected_and_server_hardening_guards(tmp_path):
+    res = _run_node(
+        f"""
+        const fs = require('fs');
+        const path = require('path');
+        const mod = require({json.dumps(str(RESILIENCE_JS))});
+
+        function makeLogRecord(type, payloadBuf) {{
+          const headerAndType = Buffer.concat([Buffer.from([type]), payloadBuf]);
+          const masked = mod.maskCrc(mod.crc32c(headerAndType));
+          const hdr = Buffer.alloc(7);
+          hdr.writeUInt32LE(masked >>> 0, 0);
+          hdr.writeUInt16LE(payloadBuf.length, 4);
+          hdr[6] = type;
+          return Buffer.concat([hdr, payloadBuf]);
+        }}
+
+        (async () => {{
+          const idbDir = path.join({json.dumps(str(tmp_path))}, 'ldb_zero_test');
+          fs.mkdirSync(idbDir, {{ recursive: true }});
+          fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), makeLogRecord(1, Buffer.from('ok')));
+          fs.writeFileSync(path.join(idbDir, '000001.ldb'), Buffer.alloc(0));
+          const zeroSizeCheck = await mod.validateLevelDbDir(idbDir);
+
+          fs.writeFileSync(path.join(idbDir, '000001.ldb'), Buffer.alloc(4096, 0x00));
+          const zeroTailCheck = await mod.validateLevelDbDir(idbDir);
+
+          fs.writeFileSync(path.join(idbDir, '000001.ldb'), Buffer.alloc(4096, 0x41));
+          const healthyCheck = await mod.validateLevelDbDir(idbDir);
+
+          console.log(JSON.stringify({{
+            zeroSizeReason: zeroSizeCheck.reason,
+            zeroTailReason: zeroTailCheck.reason,
+            healthy: healthyCheck.healthy
+          }}));
+        }})();
+        """
+    )
+    assert res["zeroSizeReason"].startswith("corrupt_ldb_size:")
+    assert res["zeroTailReason"].startswith("corrupt_ldb_zeroed:")
+    assert res["healthy"] is True
+
+    server_src = SERVER_JS.read_text(encoding="utf-8")
+    assert "recoveringFromLogout" in server_src
+    assert "authTimeoutMs: 90000" in server_src
+    assert "httpServer4.listen(PORT, '127.0.0.1'" in server_src
+    assert "httpServer6.listen(PORT, '::1')" in server_src
+    assert "WAHA_ALLOW_LOCAL_FILEPATH === '1'" in server_src
+

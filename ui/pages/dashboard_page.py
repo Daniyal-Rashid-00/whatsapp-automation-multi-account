@@ -120,10 +120,17 @@ class DashboardPage(QWidget):
 
         cursor.execute("SELECT message_id, chat_id, body, raw_payload, session_name, status, received_at FROM inbound_queue ORDER BY received_at DESC LIMIT 25;")
         rows = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute(
+            "SELECT COALESCE(session_name, 'default') as sname, COUNT(*) as cnt "
+            "FROM send_log WHERE date(sent_at) = date('now', 'localtime') GROUP BY sname;"
+        )
+        per_account_sends = {r['sname']: int(r['cnt'] or 0) for r in cursor.fetchall()}
         conn.close()
 
         q = db.get_queue_metrics()
-        today_sends = db.get_today_send_count()
+        today_sends = sum(per_account_sends.values())
+        max_account_sends = max(per_account_sends.values()) if per_account_sends else 0
         try:
             daily_cap = int(db.get_setting("send_daily_cap", "800"))
         except ValueError:
@@ -134,6 +141,8 @@ class DashboardPage(QWidget):
             "total_rules": total_rules,
             "queue": q,
             "today_sends": today_sends,
+            "max_account_sends": max_account_sends,
+            "account_sends_count": len(per_account_sends),
             "daily_cap": daily_cap,
             "accounts": accounts,
             "rows": rows,
@@ -169,11 +178,14 @@ class DashboardPage(QWidget):
         self.card_queue.set_value(f"{pending} Pending", f"{done} Replied • {ignored} Ignored")
 
         today_sends = snapshot["today_sends"]
+        max_acct_sends = snapshot.get("max_account_sends", today_sends)
         daily_cap = snapshot["daily_cap"]
         cap_label = "Unlimited" if daily_cap <= 0 else str(daily_cap)
-        self.card_sends.set_value(f"{today_sends} / {cap_label}", "Messages sent today")
-
         accounts = snapshot["accounts"]
+        if len(accounts) > 1 and daily_cap > 0:
+            self.card_sends.set_value(f"{today_sends} Total", f"Max account: {max_acct_sends} / {cap_label} cap")
+        else:
+            self.card_sends.set_value(f"{today_sends} / {cap_label}", "Messages sent today")
         account_map = {a["session_name"]: f"{a['account_alias']} ({a.get('phone_number') or 'Unlinked'})" for a in accounts}
 
         working_accounts = [a for a in accounts if a.get("status", "").upper() in ("WORKING", "CONNECTED")]

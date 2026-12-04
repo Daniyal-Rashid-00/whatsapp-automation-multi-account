@@ -3,6 +3,7 @@ import os
 import asyncio
 import threading
 import logging
+import logging.handlers
 from urllib.parse import urlparse
 from PyQt6.QtWidgets import QApplication
 
@@ -12,11 +13,39 @@ from queue_processor import DurableQueueProcessor
 from main_window import MainWindow
 from waha_launcher import WAHALauncher
 
-# Configure logging format
+# Configure console + rotating file logging so background/GUI crashes are never lost
+_log_handlers = [logging.StreamHandler()]
+try:
+    _file_handler = logging.handlers.RotatingFileHandler(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "nexus_app.log"),
+        maxBytes=5 * 1024 * 1024,
+        backupCount=2,
+        encoding="utf-8",
+    )
+    _log_handlers.append(_file_handler)
+except Exception:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=_log_handlers,
 )
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    logging.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
+
+
+def _thread_excepthook(args):
+    logging.error(
+        f"Unhandled thread exception in {getattr(args.thread, 'name', 'worker')}",
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+sys.excepthook = _excepthook
+threading.excepthook = _thread_excepthook
 
 def start_webhook_background_thread():
     t = threading.Thread(target=run_webhook_server, kwargs={"host": "127.0.0.1", "port": 8000}, daemon=True)

@@ -32,7 +32,14 @@ const ENGINE_BOOT_TIMESTAMP_SEC = Math.floor(Date.now() / 1000);
 const ENGINE_LAUNCH_CUTOFF_SEC = ENGINE_BOOT_TIMESTAMP_SEC - 300;
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)) {
+      return cb(null, true);
+    }
+    return cb(null, false);
+  },
+}));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -134,12 +141,12 @@ async function syncSessionIgnoredLabels(sessionObj, sessionName, attachListeners
       window.__nexusTargetIgnoredLabels = Array.isArray(names) ? names : [];
 
       const collectIgnored = (targetList) => {
-        const out = { matchedLabelIds: [], entries: [] };
+        const col = window.require ? window.require('WAWebCollections') : null;
+        const out = { ready: Boolean(col && col.Label), matchedLabelIds: [], entries: [] };
         try {
+          if (!col || !col.Label) return out;
           if (!targetList || targetList.length === 0) return out;
           const targetSet = new Set(targetList.map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
-          const col = window.require ? window.require('WAWebCollections') : null;
-          if (!col || !col.Label) return out;
 
           const matchedIdSet = new Set();
           const jidSet = new Set();
@@ -194,10 +201,10 @@ async function syncSessionIgnoredLabels(sessionObj, sessionName, attachListeners
       window.__nexusCollectIgnoredLabels = collectIgnored;
 
       if (doAttach && !window.__nexusLabelSyncBound) {
-        window.__nexusLabelSyncBound = true;
         try {
           const col = window.require ? window.require('WAWebCollections') : null;
-          if (col) {
+          if (col && col.Label) {
+            window.__nexusLabelSyncBound = true;
             let timer = null;
             const schedulePush = () => {
               if (timer) clearTimeout(timer);
@@ -238,6 +245,9 @@ async function syncSessionIgnoredLabels(sessionObj, sessionName, attachListeners
       return collectIgnored(window.__nexusTargetIgnoredLabels);
     }, targetNames, attachListeners);
 
+    if (!result || !result.ready) {
+      return sessionObj.ignoredLabelChatCount || 0;
+    }
     const count = applyIgnoredLabelSyncResult(sessionObj, result);
     return count;
   } catch (err) {
@@ -298,9 +308,11 @@ function sendWebhookPayload(eventData, retriesLeft = 1) {
     req.on('timeout', () => {
       req.destroy();
     });
-    req.on('error', () => {
+    req.on('error', (err) => {
       if (retriesLeft > 0 && !isShuttingDown) {
         setTimeout(() => sendWebhookPayload(eventData, retriesLeft - 1), 1200);
+      } else if (!isShuttingDown) {
+        console.warn(`⚠️ [Webhook] Delivery failed for ${eventData?.event || 'event'}:`, err?.message || 'error');
       }
     });
     req.write(data);
@@ -430,6 +442,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
 
     if (forceNew) {
       if (sessionObj) {
+        sessionObj.recoveringFromLogout = false;
+        sessionObj.pendingReloadResync = false;
         if (sessionObj.reconnectTimer) {
           clearTimeout(sessionObj.reconnectTimer);
           sessionObj.reconnectTimer = null;
@@ -465,6 +479,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
         reconnectAttempts: 0,
         reconnectTimer: null,
         recoveryAttempted: false,
+        recoveringFromLogout: false,
+        pendingReloadResync: false,
         spuriousLogoutBlocked: false,
         lastColdBackupAt: 0,
         error: null
@@ -477,6 +493,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       }
       sessionObj.status = 'STARTING';
       sessionObj.error = null;
+      sessionObj.recoveringFromLogout = false;
+      sessionObj.pendingReloadResync = false;
       sessionObj.spuriousLogoutBlocked = false;
     }
 
@@ -535,6 +553,11 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       }
     }
 
+    if (isShuttingDown || sessionsMap.get(sessionName) !== sessionObj || sessionObj.status !== 'STARTING') {
+      safeReleaseSlot();
+      return;
+    }
+
     const sessionStartTime = Date.now();
     const authStrategy = new ResilientLocalAuth({
       clientId: sessionName,
@@ -547,6 +570,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
 
     const client = new Client({
       authStrategy,
+      authTimeoutMs: 90000,
       takeoverOnConflict: false,
       takeoverTimeoutMs: 0,
       userAgent: false, // Keep browser's authentic desktop Chrome UA instead of stale hardcoded overrides
@@ -645,8 +669,19 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
     client.on('ready', async () => {
       if (sessionObj.client !== client) return;
       safeReleaseSlot();
+      sessionObj.recoveringFromLogout = false;
       if (sessionObj.readyClient === client) {
         sessionObj.status = 'WORKING';
+        if (sessionObj.pendingReloadResync) {
+          sessionObj.pendingReloadResync = false;
+          await applyDefaultDarkColorScheme();
+          await syncSessionIgnoredLabels(sessionObj, sessionName, true).catch(() => {});
+          setTimeout(() => {
+            if (sessionObj.client === client && sessionObj.status === 'WORKING') {
+              syncSessionIgnoredLabels(sessionObj, sessionName, false).catch(() => {});
+            }
+          }, 6000);
+        }
         return;
       }
       sessionObj.readyClient = client;
@@ -736,25 +771,40 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       if (reason === 'LOGOUT') {
         if (!isExplicitLogout && !sessionObj.recoveryAttempted) {
           sessionObj.recoveryAttempted = true;
-          console.warn(`🛡️ [${sessionName}] Unexpected LOGOUT detected — attempting 1-shot cold A/B backup recovery...`);
+          sessionObj.recoveringFromLogout = true;
+          // Detach active client pointer immediately so late Client.js inject()->qr events are ignored
+          sessionObj.client = null;
+          console.warn(`🛡️ [${sessionName}] Unexpected LOGOUT detected — verifying native IndexedDB before any cold rollback...`);
           sessionObj.reconnectTimer = setTimeout(async () => {
             sessionObj.reconnectTimer = null;
-            if (isShuttingDown || sessionObj.status !== 'STOPPED') return;
-            try { await client.destroy(); } catch (_) {}
-            await new Promise((r) => setTimeout(r, 600));
-            const rest = await restoreFromColdBackup(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, SESSIONS_QUARANTINE_DIR);
-            if (rest.restored) {
-              console.log(`🔄 [${sessionName}] Cold A/B backup restored cleanly, relaunching session...`);
-              startWWebSession(sessionName, false).catch(() => {});
+            if (isShuttingDown || !sessionObj.recoveringFromLogout) return;
+            sessionObj.recoveringFromLogout = false;
+            try {
+              await Promise.race([
+                client.destroy().catch(() => {}),
+                new Promise((r) => setTimeout(r, 8000)),
+              ]);
+            } catch (_) {}
+            await new Promise((r) => setTimeout(r, 800));
+            await cleanStaleProfileLocks(sessionDataDir);
+            const diag = await validateAndRepairSessionProfile(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, {
+              quarantineBaseDir: SESSIONS_QUARANTINE_DIR,
+              forceRollbackIfBackupExists: false,
+            });
+            if (diag.healthy) {
+              console.log(`🔄 [${sessionName}] Profile ready (${diag.action}) — attempting 1 clean relaunch...`);
+              startWWebSession(sessionName, false).catch((e) => {
+                console.error(`❌ [${sessionName}] Post-LOGOUT relaunch failed:`, e?.message || e);
+              });
             } else {
-              console.warn(`⚠️ [${sessionName}] No valid cold backup available for recovery; preserved profile on disk.`);
+              console.warn(`⚠️ [${sessionName}] Session unhealthy after unexpected LOGOUT (${diag.action}); preserved profile on disk.`);
               sendWebhookPayload({
                 event: 'session.status',
                 session: sessionName,
-                payload: { status: 'STOPPED', session: sessionName, reason }
+                payload: { status: 'STOPPED', session: sessionName, reason, error: 'Session unlinked / QR scan required' }
               });
             }
-          }, 1200);
+          }, 400);
           return;
         }
 
@@ -773,6 +823,11 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
         payload: { status: 'STOPPED', session: sessionName, reason }
       });
 
+      if (['TOS_BLOCK', 'SMB_TOS_BLOCK', 'DEPRECATED_VERSION'].includes(String(reason))) {
+        console.warn(`🛑 [${sessionName}] Terminal disconnect (${reason}); skipping automatic reconnect.`);
+        return;
+      }
+
       // Bounded exponential backoff that keeps retrying during extended Wi-Fi / power outages
       const backoffScheduleMs = [10000, 20000, 40000, 60000, 120000];
       const attempt = (sessionObj.reconnectAttempts || 0) + 1;
@@ -782,7 +837,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       console.log(`🔄 [${sessionName}] Reconnect attempt ${attempt} in ${Math.round(delayMs / 1000)}s...`);
       sessionObj.reconnectTimer = setTimeout(() => {
         sessionObj.reconnectTimer = null;
-        if (!isShuttingDown && sessionObj.status === 'STOPPED') {
+        if (!isShuttingDown && sessionObj.status === 'STOPPED' && (!enabledSessionsFilter || enabledSessionsFilter.has(sessionName))) {
           startWWebSession(sessionName, false).catch(() => {});
         }
       }, delayMs);
@@ -963,13 +1018,13 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
             payload: { status: 'STOPPED', session: sessionName, error: errMsg }
           });
 
-          const frameErr = /detached|context was destroyed|ERR_ABORTED|Target closed/i.test(errMsg);
+          const frameErr = /detached|context was destroyed|ERR_ABORTED|Target closed|Cannot read properties of null|WAWebSocketModel|Socket/i.test(errMsg);
           const timeoutErr = /timed out|timeout/i.test(errMsg);
           const tries = sessionObj.initRetryCount || 0;
           const maxRetries = frameErr ? 2 : (timeoutErr ? 1 : 0);
           if (!isShuttingDown && (frameErr || timeoutErr) && tries < maxRetries) {
             sessionObj.initRetryCount = tries + 1;
-            const retryMs = timeoutErr ? 4000 : 2500;
+            const retryMs = timeoutErr ? 4000 : 3000;
             console.log(`🔄 [${sessionName}] Launch interruption (${timeoutErr ? 'timeout' : 'transient'}) — retrying (${sessionObj.initRetryCount}/${maxRetries}) in ${(retryMs / 1000).toFixed(1)}s...`);
             if (sessionObj.reconnectTimer) clearTimeout(sessionObj.reconnectTimer);
             sessionObj.reconnectTimer = setTimeout(() => {
@@ -992,7 +1047,18 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       });
     }
     })().catch((err) => {
-      console.error(`❌ [${sessionName}] Serialized launch error:`, err?.message || err);
+      safeReleaseSlot();
+      const errMsg = err?.message || String(err);
+      console.error(`❌ [${sessionName}] Serialized launch error:`, errMsg);
+      if (sessionsMap.get(sessionName) === sessionObj && sessionObj.status === 'STARTING') {
+        sessionObj.status = 'STOPPED';
+        sessionObj.error = errMsg;
+        sendWebhookPayload({
+          event: 'session.status',
+          session: sessionName,
+          payload: { status: 'STOPPED', session: sessionName, error: errMsg }
+        });
+      }
     });
 
     return sessionObj;
@@ -1059,6 +1125,9 @@ app.post('/api/sessions/start', async (req, res) => {
   hostOrchestratingStart = true;
   const sessionName = req.body.session || 'default';
   const forceNew = Boolean(req.body.scan_qr || req.body.force_new);
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.add(sessionName);
+  }
   try {
     const existing = sessionsMap.get(sessionName);
     if (!forceNew && existing && existing.status === 'WORKING') {
@@ -1120,9 +1189,11 @@ app.post('/api/sessions/reload', async (req, res) => {
   }
   try {
     console.log(`♻️ Reloading WhatsApp Web tab for session [${sessionName}] to free in-page JS heap...`);
+    sessionObj.pendingReloadResync = true;
     await sessionObj.client.pupPage.reload({ waitUntil: 'domcontentloaded' });
     setTimeout(() => {
-      if (sessionObj && sessionObj.client && sessionObj.status === 'WORKING') {
+      if (sessionObj && sessionObj.client && sessionObj.status === 'WORKING' && sessionObj.pendingReloadResync) {
+        sessionObj.pendingReloadResync = false;
         syncSessionIgnoredLabels(sessionObj, sessionName, true).catch(() => {});
       }
     }, 5000);
@@ -1135,9 +1206,14 @@ app.post('/api/sessions/reload', async (req, res) => {
 
 app.post('/api/sessions/logout', async (req, res) => {
   const sessionName = req.body.session || 'default';
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.delete(sessionName);
+  }
   const sessionObj = sessionsMap.get(sessionName);
 
   if (sessionObj) {
+    sessionObj.recoveringFromLogout = false;
+    sessionObj.pendingReloadResync = false;
     if (sessionObj.dedupeInterval) {
       clearInterval(sessionObj.dedupeInterval);
       sessionObj.dedupeInterval = null;
@@ -1151,14 +1227,20 @@ app.post('/api/sessions/logout', async (req, res) => {
     }
     if (sessionObj.client) {
       try { await sessionObj.client.logout(); } catch (e) {}
-      try { await sessionObj.client.destroy(); } catch (e) {}
+      try {
+        await Promise.race([
+          sessionObj.client.destroy().catch(() => {}),
+          new Promise((r) => setTimeout(r, 8000)),
+        ]);
+      } catch (e) {}
     }
   }
 
+  await new Promise((r) => setTimeout(r, 600));
   const sessionDataDir = path.join(SESSIONS_ROOT_DIR, `session-${sessionName}`);
   const sessionBackupDir = path.join(SESSIONS_BACKUP_DIR, `session-${sessionName}`);
-  try { await fsp.rm(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
-  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionDataDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 400 }); } catch (e) {}
+  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 400 }); } catch (e) {}
 
   if (sessionObj) {
     sessionObj.status = 'STOPPED';
@@ -1179,9 +1261,14 @@ app.post('/api/sessions/logout', async (req, res) => {
 
 app.delete('/api/sessions/:session', async (req, res) => {
   const sessionName = req.params.session;
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.delete(sessionName);
+  }
   const sessionObj = sessionsMap.get(sessionName);
 
   if (sessionObj) {
+    sessionObj.recoveringFromLogout = false;
+    sessionObj.pendingReloadResync = false;
     if (sessionObj.dedupeInterval) {
       clearInterval(sessionObj.dedupeInterval);
       sessionObj.dedupeInterval = null;
@@ -1194,14 +1281,20 @@ app.delete('/api/sessions/:session', async (req, res) => {
       sessionObj.authStrategy.allowExplicitLogout = true;
     }
     if (sessionObj.client) {
-      try { await sessionObj.client.destroy(); } catch (e) {}
+      try {
+        await Promise.race([
+          sessionObj.client.destroy().catch(() => {}),
+          new Promise((r) => setTimeout(r, 8000)),
+        ]);
+      } catch (e) {}
     }
   }
 
+  await new Promise((r) => setTimeout(r, 600));
   const sessionDataDir = path.join(SESSIONS_ROOT_DIR, `session-${sessionName}`);
   const sessionBackupDir = path.join(SESSIONS_BACKUP_DIR, `session-${sessionName}`);
-  try { await fsp.rm(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
-  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionDataDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 400 }); } catch (e) {}
+  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 400 }); } catch (e) {}
 
   sessionsMap.delete(sessionName);
 
@@ -1280,7 +1373,7 @@ app.post('/api/sendFile', async (req, res) => {
     if (file && file.data) {
       const mimetype = file.mimetype || 'application/octet-stream';
       media = new MessageMedia(mimetype, file.data, filename || file.filename || 'file');
-    } else if (targetPath && fs.existsSync(targetPath)) {
+    } else if (process.env.WAHA_ALLOW_LOCAL_FILEPATH === '1' && targetPath && fs.existsSync(targetPath)) {
       media = MessageMedia.fromFilePath(targetPath);
       if (filename) media.filename = filename;
     }
@@ -1320,8 +1413,8 @@ app.post('/api/sendFile', async (req, res) => {
 
     res.status(400).json({ error: 'File path or data not found' });
   } catch (err) {
-    console.error('❌ Error sending file:', err.message, err.stack);
-    res.status(500).json({ error: err.message, stack: err.stack });
+    console.error('❌ Error sending file:', err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1902,7 +1995,7 @@ async function gracefulShutdownEngine(sourceSignal = 'API') {
       destroyTasks.push(
         Promise.race([
           c.destroy().catch(() => {}),
-          new Promise((r) => setTimeout(r, 6000)),
+          new Promise((r) => setTimeout(r, 10000)),
         ])
       );
     }
@@ -1913,19 +2006,25 @@ async function gracefulShutdownEngine(sourceSignal = 'API') {
   }
 
   if (workingSessionsToBackup.length > 0) {
-    // Allow Windows OS handles on LevelDB LOCK/WAL files to release cleanly, then back up in parallel
-    await new Promise(r => setTimeout(r, 600));
-    await Promise.allSettled(
-      workingSessionsToBackup.map(async (sName) => {
-        const profileDir = path.join(SESSIONS_ROOT_DIR, `session-${sName}`);
-        const bkRes = await commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sName);
-        if (bkRes.ok) {
-          console.log(`💾 [${sName}] Shutdown cold A/B backup committed (${bkRes.slot}).`);
-        }
-      })
-    );
+    // Allow Windows OS handles on LevelDB LOCK/WAL files to release cleanly, then back up sequentially to avoid HDD thrashing
+    await new Promise(r => setTimeout(r, 1000));
+    for (const sName of workingSessionsToBackup) {
+      const profileDir = path.join(SESSIONS_ROOT_DIR, `session-${sName}`);
+      const bkRes = await commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sName);
+      if (bkRes.ok) {
+        console.log(`💾 [${sName}] Shutdown cold A/B backup committed (${bkRes.slot}).`);
+      } else {
+        console.warn(`⚠️ [${sName}] Shutdown cold backup skipped/failed: ${bkRes.reason}`);
+      }
+    }
   }
 
+  if (httpServer4) {
+    try { httpServer4.close(); } catch (_) {}
+  }
+  if (httpServer6) {
+    try { httpServer6.close(); } catch (_) {}
+  }
   process.exit(0);
 }
 
@@ -1939,9 +2038,15 @@ app.post('/api/shutdown', async (req, res) => {
   }, 50);
 });
 
-// Start Express Server & Auto-Restore Allowed Saved Sessions (when not already driven by Python host)
-app.listen(PORT, async () => {
-  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://localhost:${PORT}`);
+// Dual loopback listeners (127.0.0.1 + ::1): keeps LAN 0.0.0.0/:: completely closed
+// while preventing Windows IPv6 localhost fallback stalls (~2000ms -> ~2ms).
+const httpServer4 = http.createServer(app);
+const httpServer6 = http.createServer(app);
+httpServer6.on('error', () => {});
+
+httpServer4.listen(PORT, '127.0.0.1', async () => {
+  httpServer6.listen(PORT, '::1');
+  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://127.0.0.1:${PORT} (dual-loopback)`);
   pruneWwebjsCache(WWEB_CACHE_DIR, 5).catch(() => {});
 
   // Wait briefly so Python host (main.py) can orchestrate enabled accounts without race

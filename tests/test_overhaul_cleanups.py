@@ -209,3 +209,48 @@ def test_ui_accounts_reload_imports_and_ai_model_not_overwritten():
         acc_page.close()
         acc_page.deleteLater()
     app.processEvents()
+
+
+def test_vault_dpapi_fallback_and_legacy_plaintext_read(monkeypatch):
+    import os
+    import vault
+
+    monkeypatch.setattr(vault, "KEYRING_AVAILABLE", False)
+    with vault._VAULT_LOCK:
+        vault._FALLBACK_VAULT.clear()
+
+    assert vault.store_secret("dpapi_test_key", "super_secret_token_99") is True
+    stored_raw = database.get_setting("vault_dpapi_test_key", "")
+    if os.name == "nt":
+        assert stored_raw.startswith("dpapi:")
+        assert "super_secret_token_99" not in stored_raw
+
+    with vault._VAULT_LOCK:
+        vault._FALLBACK_VAULT.clear()
+    assert vault.retrieve_secret("dpapi_test_key") == "super_secret_token_99"
+
+    # Legacy plaintext row remains readable cleanly
+    with vault._VAULT_LOCK:
+        vault._FALLBACK_VAULT.clear()
+    database.set_setting("vault_legacy_plain", "plain_api_key_abc")
+    assert vault.retrieve_secret("legacy_plain") == "plain_api_key_abc"
+
+    assert vault.delete_secret("dpapi_test_key") is True
+    assert vault.delete_secret("legacy_plain") is True
+    assert database.get_setting("vault_dpapi_test_key", "") == ""
+
+
+def test_dedup_survival_and_excluded_numbers_ram_cache():
+    assert database.is_message_duplicate("recent-msg-1") is False
+    database.reset_session_queue_on_startup()
+    # Recent message_dedup hash (< 2 days) must survive quick restarts within 5-min cutoff
+    assert database.is_message_duplicate("recent-msg-1") is True
+
+    # Excluded number cache respects ignored_numbers_enabled toggle without extra queries
+    database.add_excluded_number("+92 300 1234567", label="VIP", account_target="ALL")
+    assert database.is_number_excluded("923001234567@c.us", session_name="account_gc") is True
+    database.set_setting("ignored_numbers_enabled", "0")
+    assert database.is_number_excluded("923001234567@c.us", session_name="account_gc") is False
+    database.set_setting("ignored_numbers_enabled", "1")
+    assert database.is_number_excluded("923001234567@c.us", session_name="account_gc") is True
+

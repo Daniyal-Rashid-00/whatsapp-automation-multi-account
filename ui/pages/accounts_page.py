@@ -1,5 +1,7 @@
 import logging
+import re
 import threading
+import time
 import httpx
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QTableWidget,
@@ -20,6 +22,8 @@ class AccountsPage(QWidget):
 
         self._last_session_names: list = []
         self._refresh_in_flight = False
+        self._poll_tick = 0
+        self._force_reconcile = False
         self._accounts_loaded.connect(self._apply_accounts_matrix)
 
         layout = QVBoxLayout(self)
@@ -130,10 +134,31 @@ class AccountsPage(QWidget):
         if self._refresh_in_flight:
             return
         self._refresh_in_flight = True
+        self._poll_tick += 1
+        should_reconcile = self._force_reconcile or (self._poll_tick % 3 == 0)
+        self._force_reconcile = False
 
         def worker():
             try:
                 accs = db.get_all_accounts()
+                if should_reconcile and accs:
+                    live_list = WAHAClient().get_sessions_sync()
+                    if live_list:
+                        live_map = {s.get("session"): s for s in live_list if isinstance(s, dict) and s.get("session")}
+                        changed = False
+                        for a in accs:
+                            sn = a.get("session_name")
+                            live = live_map.get(sn)
+                            if live:
+                                live_st = str(live.get("status") or "STOPPED").upper()
+                                live_ph = live.get("phone") or ""
+                                live_err = live.get("error") or ""
+                                db_st = str(a.get("status") or "STOPPED").upper()
+                                if live_st != db_st or (live_ph and live_ph != (a.get("phone_number") or "")):
+                                    db.update_account_status(sn, live_st, phone_number=live_ph, last_error=live_err)
+                                    changed = True
+                        if changed:
+                            accs = db.get_all_accounts()
             except Exception:
                 accs = []
             self._accounts_loaded.emit(accs)
@@ -213,6 +238,14 @@ class AccountsPage(QWidget):
             def make_toggle_handler(sname):
                 def handler(checked: bool):
                     db.toggle_account(sname, 1 if checked else 0)
+                    def _sync_enabled():
+                        try:
+                            accs = db.get_all_accounts()
+                            enabled_list = [a["session_name"] for a in accs if a.get("is_enabled", 1) == 1]
+                            WAHAClient().sync_enabled_sessions_sync(enabled_list)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_sync_enabled, daemon=True).start()
                 return handler
 
             toggle.stateChanged.connect(make_toggle_handler(session_name))
@@ -376,6 +409,7 @@ class AccountsPage(QWidget):
 
     def _manual_refresh_matrix(self):
         self._last_session_names = []  # Force full table matrix rebuild
+        self._force_reconcile = True
         self.refresh_accounts_matrix()
 
     def _add_account_dialog(self):
@@ -385,7 +419,11 @@ class AccountsPage(QWidget):
         )
         if ok and alias.strip():
             clean_alias = alias.strip()
-            session_name = f"account_{clean_alias.lower().replace(' ', '_')}"
+            slug = re.sub(r"[^a-z0-9_-]+", "_", clean_alias.lower()).strip("_")
+            if not slug:
+                QMessageBox.warning(self, "Invalid Alias", "Please include at least one English letter or digit in the alias.")
+                return
+            session_name = f"account_{slug}"
             try:
                 db.add_account(session_name=session_name, account_alias=clean_alias)
                 self._last_session_names = []  # Force table rebuild
@@ -424,15 +462,24 @@ class AccountsPage(QWidget):
                 port = urlparse(w_url).port or 3000
             except Exception:
                 port = 3000
-            WAHALauncher.start_waha_engine(port=port)
-            httpx.post(
+            ok, launch_msg = WAHALauncher.start_waha_engine(port=port)
+            if not ok:
+                logging.error(f"Gateway launch failed while starting [{session_name}]: {launch_msg}")
+                db.update_account_status(session_name, "STOPPED", last_error=f"Gateway error: {launch_msg[:80]}")
+                return
+            resp = httpx.post(
                 f"{w_url}/api/sessions/start",
                 json={"session": session_name, "scan_qr": force_new, "force_new": force_new},
                 headers=WAHAClient()._get_headers(),
-                timeout=8.0
+                timeout=15.0
             )
-        except Exception:
-            pass
+            if resp.status_code != 200:
+                err_txt = (resp.text or f"HTTP {resp.status_code}")[:100]
+                logging.error(f"Failed to start session [{session_name}] at {w_url}: {resp.status_code} {err_txt}")
+                db.update_account_status(session_name, "STOPPED", last_error=f"Start error: {err_txt}")
+        except Exception as exc:
+            logging.error(f"Exception starting session [{session_name}]: {exc}")
+            db.update_account_status(session_name, "STOPPED", last_error=f"Start exception: {str(exc)[:80]}")
 
     def _logout_session_action(self, session_name: str):
         reply = QMessageBox.question(
@@ -470,7 +517,7 @@ class AccountsPage(QWidget):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.refresh_timer.stop()
-            db.delete_account(session_name)
+            db.delete_account(session_name, delete_files=False)
             self._last_session_names = []
             self.refresh_accounts_matrix()
 
@@ -486,7 +533,12 @@ class AccountsPage(QWidget):
         try:
             w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
             headers = WAHAClient()._get_headers()
-            httpx.post(f"{w_url}/api/sessions/logout", json={"session": session_name}, headers=headers, timeout=4.0)
-            httpx.delete(f"{w_url}/api/sessions/{session_name}", headers=headers, timeout=8.0)
-        except Exception:
-            pass
+            try:
+                httpx.delete(f"{w_url}/api/sessions/{session_name}", headers=headers, timeout=20.0)
+            except Exception as e:
+                logging.warning(f"Gateway DELETE failed for [{session_name}]: {e}")
+        finally:
+            try:
+                db.delete_account(session_name, delete_files=True)
+            except Exception:
+                pass

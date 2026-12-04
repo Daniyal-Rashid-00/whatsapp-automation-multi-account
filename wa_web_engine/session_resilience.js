@@ -198,14 +198,42 @@ async function validateLevelDbDir(dirPath) {
     return result;
   }
 
+  const ldbFiles = [];
   for (const ent of entries) {
     if (!ent.isFile()) continue;
     const fp = path.join(dirPath, ent.name);
     try {
       const st = await fsp.stat(fp);
       result.totalBytes += st.size;
-      if (ent.name.endsWith('.ldb')) result.ldbCount++;
+      if (ent.name.endsWith('.ldb')) {
+        result.ldbCount++;
+        ldbFiles.push({ name: ent.name, path: fp, size: st.size });
+      }
     } catch (_) {}
+  }
+
+  for (const ldb of ldbFiles) {
+    if (ldb.size < 48) {
+      result.reason = `corrupt_ldb_size:${ldb.name}`;
+      return result;
+    }
+    try {
+      const tailLen = Math.min(64, ldb.size);
+      const fh = await fsp.open(ldb.path, 'r');
+      try {
+        const tailBuf = Buffer.alloc(tailLen);
+        await fh.read(tailBuf, 0, tailLen, ldb.size - tailLen);
+        if (tailBuf.every((b) => b === 0)) {
+          result.reason = `corrupt_ldb_zeroed:${ldb.name}`;
+          return result;
+        }
+      } finally {
+        await fh.close();
+      }
+    } catch (_) {
+      result.reason = `unreadable_ldb:${ldb.name}`;
+      return result;
+    }
   }
 
   const currentFile = path.join(dirPath, 'CURRENT');
@@ -430,9 +458,25 @@ async function resolveBestBackupSlotDir(backupSessionDir) {
   for (const cand of candidates) {
     const idbDir = path.join(cand.dir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
     const check = await validateLevelDbDir(idbDir);
-    if (check.healthy) {
-      return { slotDir: cand.dir, meta: cand.meta, check };
+    if (!check.healthy) continue;
+
+    const lsDir = path.join(cand.dir, 'Default', 'Local Storage', 'leveldb');
+    if (await pathExists(lsDir)) {
+      const lsCheck = await validateLevelDbDir(lsDir);
+      if (!lsCheck.healthy) continue;
     }
+
+    const localStatePath = path.join(cand.dir, 'Local State');
+    if (await pathExists(localStatePath)) {
+      try {
+        const lsStat = await fsp.stat(localStatePath);
+        if (lsStat.size === 0) continue;
+      } catch (_) {
+        continue;
+      }
+    }
+
+    return { slotDir: cand.dir, meta: cand.meta, check };
   }
   return null;
 }
@@ -875,6 +919,7 @@ function getChromeLaunchArgs() {
 function createPuppeteerClientOptions({ userDataDir } = {}) {
   const opts = {
     headless: false,
+    defaultViewport: null,
     protocolTimeout: CLIENT_PROTOCOL_TIMEOUT_MS,
     ignoreDefaultArgs: [...IGNORED_PUPPETEER_DEFAULT_ARGS],
     args: getChromeLaunchArgs(),
