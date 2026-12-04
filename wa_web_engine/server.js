@@ -1074,6 +1074,9 @@ app.post('/api/sessions/start', async (req, res) => {
   hostOrchestratingStart = true;
   const sessionName = req.body.session || 'default';
   const forceNew = Boolean(req.body.scan_qr || req.body.force_new);
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.add(sessionName);
+  }
   try {
     const existing = sessionsMap.get(sessionName);
     if (!forceNew && existing && existing.status === 'WORKING') {
@@ -1152,6 +1155,9 @@ app.post('/api/sessions/reload', async (req, res) => {
 
 app.post('/api/sessions/logout', async (req, res) => {
   const sessionName = req.body.session || 'default';
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.delete(sessionName);
+  }
   const sessionObj = sessionsMap.get(sessionName);
 
   if (sessionObj) {
@@ -1196,6 +1202,9 @@ app.post('/api/sessions/logout', async (req, res) => {
 
 app.delete('/api/sessions/:session', async (req, res) => {
   const sessionName = req.params.session;
+  if (enabledSessionsFilter) {
+    enabledSessionsFilter.delete(sessionName);
+  }
   const sessionObj = sessionsMap.get(sessionName);
 
   if (sessionObj) {
@@ -1943,6 +1952,12 @@ async function gracefulShutdownEngine(sourceSignal = 'API') {
     );
   }
 
+  if (httpServer4) {
+    try { httpServer4.close(); } catch (_) {}
+  }
+  if (httpServer6) {
+    try { httpServer6.close(); } catch (_) {}
+  }
   process.exit(0);
 }
 
@@ -1956,9 +1971,15 @@ app.post('/api/shutdown', async (req, res) => {
   }, 50);
 });
 
-// Start Express Server & Auto-Restore Allowed Saved Sessions (when not already driven by Python host)
-app.listen(PORT, '127.0.0.1', async () => {
-  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://127.0.0.1:${PORT}`);
+// Dual loopback listeners (127.0.0.1 + ::1): keeps LAN 0.0.0.0/:: completely closed
+// while preventing Windows IPv6 localhost fallback stalls (~2000ms -> ~2ms).
+const httpServer4 = http.createServer(app);
+const httpServer6 = http.createServer(app);
+httpServer6.on('error', () => {});
+
+httpServer4.listen(PORT, '127.0.0.1', async () => {
+  httpServer6.listen(PORT, '::1');
+  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://127.0.0.1:${PORT} (dual-loopback)`);
   pruneWwebjsCache(WWEB_CACHE_DIR, 5).catch(() => {});
 
   // Wait briefly so Python host (main.py) can orchestrate enabled accounts without race

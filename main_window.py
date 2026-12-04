@@ -144,6 +144,16 @@ class MainWindow(QMainWindow):
             self.page_accounts.refresh_accounts_matrix()
         elif index == 5:
             self.page_saver.refresh_accounts()
+        elif index == 6:
+            self.page_settings._refresh_account_dropdown()
+            if not self.page_settings.txt_waha_key.text().strip():
+                try:
+                    from vault import retrieve_secret
+                    wkey = retrieve_secret(db.get_setting("waha_api_key_ref", "nexus_waha_key")) or ""
+                    if wkey:
+                        self.page_settings.txt_waha_key.setText(wkey)
+                except Exception:
+                    pass
 
     def _on_global_toggle_changed(self, enabled: bool):
         self.queue_processor.set_global_automation(enabled)
@@ -211,8 +221,15 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         from urllib.parse import urlparse
+        from PyQt6.QtWidgets import QApplication
         if hasattr(self, "timer") and self.timer:
             self.timer.stop()
+        if hasattr(self, "page_accounts") and getattr(self.page_accounts, "refresh_timer", None):
+            self.page_accounts.refresh_timer.stop()
+        if hasattr(self, "sidebar") and getattr(self.sidebar, "btn_exit", None):
+            self.sidebar.btn_exit.setEnabled(False)
+            self.sidebar.btn_exit.setText("⏳ Exiting...")
+            QApplication.processEvents()
         if hasattr(self, "queue_processor") and self.queue_processor:
             try:
                 self.queue_processor.stop()

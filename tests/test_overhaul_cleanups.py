@@ -254,3 +254,35 @@ def test_vault_dpapi_fallback_and_exit_preserves_send_log(monkeypatch):
     main_win_src = (Path(__file__).resolve().parents[1] / "main_window.py").read_text(encoding="utf-8")
     close_section = main_win_src.split("def closeEvent(self, event):", 1)[1]
     assert "clear_activity_logs" not in close_section
+    assert "refresh_timer.stop()" in close_section
+
+
+def test_exit_studio_button_and_settings_tab_wiring(monkeypatch):
+    from unittest.mock import MagicMock
+    from PyQt6.QtWidgets import QApplication
+    import main_window
+    from queue_processor import DurableQueueProcessor
+
+    app = QApplication.instance() or QApplication([])
+    mock_stop = MagicMock(return_value=True)
+    monkeypatch.setattr(main_window.WAHALauncher, "stop_waha_engine", mock_stop)
+
+    qp = DurableQueueProcessor(max_concurrent_workers=1)
+    qp.is_running = True
+    win = main_window.MainWindow(queue_processor=qp)
+    try:
+        database.add_account("account_new_1", "New Line #1")
+        win._on_page_changed(6)
+        acc_items = [win.page_settings.cmb_ign_target.itemData(i) for i in range(win.page_settings.cmb_ign_target.count())]
+        assert "account_new_1" in acc_items
+
+        # Simulate clicking Sidebar 'Exit Studio' button
+        win.sidebar.btn_exit.click()
+        app.processEvents()
+        assert qp.is_running is False
+        assert not win.timer.isActive()
+        assert not win.page_accounts.refresh_timer.isActive()
+        mock_stop.assert_called_once()
+    finally:
+        win.deleteLater()
+        app.processEvents()

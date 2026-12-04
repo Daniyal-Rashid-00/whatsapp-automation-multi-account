@@ -321,11 +321,13 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
     assert "webVersionCache:" in server_src
     assert "type: 'local'" in server_src
     assert "shouldRunPreLaunchColdBackup" in server_src
-    assert "app.listen(PORT, '127.0.0.1'" in server_src
+    assert "httpServer4.listen(PORT, '127.0.0.1'" in server_src
+    assert "httpServer6.listen(PORT, '::1')" in server_src
     assert "WAHA_ALLOW_LOCAL_FILEPATH === '1'" in server_src
     assert "stack: err.stack" not in server_src
     assert "validateAndRepairSessionProfile(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName" in server_src
     assert "enabledSessionsFilter.has(sessionName)" in server_src
+    assert "enabledSessionsFilter.add(sessionName)" in server_src
     assert "new ResilientLocalAuth" in server_src
     assert "gracefulShutdownEngine" in server_src
     assert "'Local State'" in resilience_src
