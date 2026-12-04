@@ -1,5 +1,6 @@
 import threading
 import asyncio
+import httpx
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QComboBox, QLineEdit, QTextEdit, QPushButton, QMessageBox, QFrame, QScrollArea, QDialog
@@ -100,31 +101,7 @@ class AIPage(QWidget):
 
         card_layout.addLayout(row_master)
 
-        # 1b. Voice Note AI Auto-Reply Switch
-        row_voice = QHBoxLayout()
-        row_voice.setSpacing(14)
-
-        is_voice_on = get_setting("ai_voice_enabled", "1") == "1"
-        self.tog_voice = ToggleSwitch(checked=is_voice_on)
-        self.tog_voice.stateChanged.connect(self._on_voice_toggled)
-        row_voice.addWidget(self.tog_voice, alignment=Qt.AlignmentFlag.AlignVCenter)
-
-        v_v_title = QVBoxLayout()
-        v_v_title.setSpacing(2)
-        v_status = "ENABLED (ON)" if is_voice_on else "DISABLED (OFF)"
-        v_color = "#22C55E" if is_voice_on else "#EF4444"
-        self.lbl_v_title = QLabel(f"Voice Note AI Auto-Replies: {v_status}")
-        self.lbl_v_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {v_color};")
-        v_v_title.addWidget(self.lbl_v_title)
-        lbl_v_sub = QLabel("Automatically listen to customer voice messages (.ogg) and send instant text replies.")
-        lbl_v_sub.setStyleSheet("font-size: 11px; color: #8B949E;")
-        v_v_title.addWidget(lbl_v_sub)
-        row_voice.addLayout(v_v_title)
-        row_voice.addStretch()
-
-        card_layout.addLayout(row_voice)
-
-        # 1c. Conversation Memory (Context Window) Switch
+        # 1b. Conversation Memory (Context Window) Switch
         row_context = QHBoxLayout()
         row_context.setSpacing(14)
 
@@ -283,10 +260,10 @@ class AIPage(QWidget):
         row_k4, self.tog_slot_4 = self._build_key_row(self.txt_api_key_4, "nexus_openrouter_key", "OpenRouter", 4)
         v_key_pool.addLayout(row_k4)
 
-        # Key Slot 5 (Groq Cloud Voice & Failover)
+        # Key Slot 5 (Groq Cloud LLM Failover)
         self.txt_api_key_5 = QLineEdit()
         self.txt_api_key_5.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_api_key_5.setPlaceholderText("Groq Key (gsk_...) — Free Whisper V3 Voice & Tier 3 Failover")
+        self.txt_api_key_5.setPlaceholderText("Groq Key (gsk_...) — Free Tier LLM Failover")
         row_k5, self.tog_slot_5 = self._build_key_row(self.txt_api_key_5, "nexus_groq_key", "Groq Cloud", 5)
         v_key_pool.addLayout(row_k5)
 
@@ -465,16 +442,6 @@ class AIPage(QWidget):
             self.lbl_pool_status.setText("🔴 0 Keys Configured (AI Disabled)")
             self.lbl_pool_status.setStyleSheet("font-size: 11px; font-weight: 700; color: #EF4444;")
 
-    def _on_voice_toggled(self, checked: bool):
-        is_on = "1" if checked else "0"
-        set_setting("ai_voice_enabled", is_on)
-        if checked:
-            self.lbl_v_title.setText("Voice Note AI Auto-Replies: ENABLED (ON)")
-            self.lbl_v_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #22C55E;")
-        else:
-            self.lbl_v_title.setText("Voice Note AI Auto-Replies: DISABLED (OFF)")
-            self.lbl_v_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #EF4444;")
-
     def _on_context_toggled(self, checked: bool):
         is_on = "1" if checked else "0"
         set_setting("ai_context_enabled", is_on)
@@ -507,15 +474,6 @@ class AIPage(QWidget):
         self.lbl_m_title.setText(f"AI Engine Master Switch: {status_text}")
         self.lbl_m_title.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {status_color};")
 
-        voice_on = get_setting("ai_voice_enabled", "1") == "1"
-        self.tog_voice.blockSignals(True)
-        self.tog_voice.setChecked(voice_on)
-        self.tog_voice.blockSignals(False)
-        v_status = "ENABLED (ON)" if voice_on else "DISABLED (OFF)"
-        v_color = "#22C55E" if voice_on else "#EF4444"
-        self.lbl_v_title.setText(f"Voice Note AI Auto-Replies: {v_status}")
-        self.lbl_v_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {v_color};")
-
         context_on = get_setting("ai_context_enabled", "1") == "1"
         self.tog_context.blockSignals(True)
         self.tog_context.setChecked(context_on)
@@ -533,9 +491,7 @@ class AIPage(QWidget):
             self.cmb_operating_mode.setCurrentIndex(0)
         self.cmb_operating_mode.blockSignals(False)
 
-        model = get_setting("ai_model_name", "gemini-3.5-flash-lite")
-        if model in ("gemini-1.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"):
-            model = "gemini-3.5-flash-lite"
+        model = get_setting("ai_model_name", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite"
         self.txt_model_id.setText(model)
 
         or_model = get_setting("openrouter_model_name", "openrouter/free")
@@ -596,17 +552,34 @@ class AIPage(QWidget):
         self.lbl_test_result.setStyleSheet("color: #F59E0B; font-weight: 600;")
 
         def worker():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            results = []
-            for slot, name, key, model, prov in active_tests:
-                slot_enabled = get_setting(f"ai_slot_{slot}_enabled", "1") == "1"
-                if not slot_enabled:
-                    results.append((name, None, "Disabled / Paused (Switch OFF)", 0.0))
-                    continue
-                ok, msg, lat = loop.run_until_complete(test_ai_connection(key, model, prov))
-                results.append((name, ok, msg, lat))
-            loop.close()
+            async def _run_probes():
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    tasks = []
+                    ordered = []
+                    for slot, name, key, model, prov in active_tests:
+                        slot_enabled = get_setting(f"ai_slot_{slot}_enabled", "1") == "1"
+                        if not slot_enabled:
+                            ordered.append((name, None))
+                        else:
+                            idx = len(tasks)
+                            tasks.append(test_ai_connection(key, model, prov, client=client))
+                            ordered.append((name, idx))
+
+                    probe_outcomes = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+                    final_results = []
+                    for name, idx_or_none in ordered:
+                        if idx_or_none is None:
+                            final_results.append((name, None, "Disabled / Paused (Switch OFF)", 0.0))
+                        else:
+                            res = probe_outcomes[idx_or_none]
+                            if isinstance(res, Exception):
+                                final_results.append((name, False, str(res), 0.0))
+                            else:
+                                ok, msg, lat = res
+                                final_results.append((name, ok, msg, lat))
+                    return final_results
+
+            results = asyncio.run(_run_probes())
 
             # Format summary cleanly so it wraps nicely
             lines = []

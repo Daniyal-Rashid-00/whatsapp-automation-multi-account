@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const { LocalAuth } = require('whatsapp-web.js');
 
@@ -35,12 +36,24 @@ function maskCrc(crc) {
   return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0;
 }
 
+function yieldEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function pathExists(p) {
+  try {
+    await fsp.access(p);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
- * Inspects a Chromium LevelDB .log or MANIFEST-* file using exact 32KB block
+ * Parses an in-memory LevelDB .log / MANIFEST buffer using exact 32KB block
  * and masked Castagnoli CRC32C record framing.
  */
-function inspectLevelDbLogFile(filePath) {
-  const buf = fs.readFileSync(filePath);
+function parseLevelDbLogBuffer(buf, fileName) {
   const size = buf.length;
   let blockOff = 0;
   let records = 0;
@@ -59,7 +72,6 @@ function inspectLevelDbLogFile(filePath) {
       const type = buf[p + 6];
 
       if (masked === 0 && len === 0 && type === 0) {
-        // Valid LevelDB trailer or pre-zeroed tail check
         let allZeroRemaining = true;
         for (let k = p; k < size; k++) {
           if (buf[k] !== 0) {
@@ -69,7 +81,7 @@ function inspectLevelDbLogFile(filePath) {
         }
         if (allZeroRemaining) {
           return {
-            file: path.basename(filePath),
+            file: fileName,
             size,
             records,
             lastValidEnd,
@@ -94,27 +106,23 @@ function inspectLevelDbLogFile(filePath) {
       }
 
       if (type === 1) {
-        // FULL record
         if (inFragment) {
           corruptedAt = p;
           break;
         }
         lastValidEnd = p + 7 + len;
       } else if (type === 2) {
-        // FIRST fragment
         if (inFragment) {
           corruptedAt = p;
           break;
         }
         inFragment = true;
       } else if (type === 3) {
-        // MIDDLE fragment
         if (!inFragment) {
           corruptedAt = p;
           break;
         }
       } else if (type === 4) {
-        // LAST fragment
         if (!inFragment) {
           corruptedAt = p;
           break;
@@ -129,7 +137,6 @@ function inspectLevelDbLogFile(filePath) {
 
     if (corruptedAt !== -1) break;
 
-    // Leftover < 7 bytes inside a block is a standard trailer if all zero
     const remainingStart = blockOff + off;
     if (remainingStart < blockEnd) {
       let trailerZero = true;
@@ -149,7 +156,7 @@ function inspectLevelDbLogFile(filePath) {
   }
 
   return {
-    file: path.basename(filePath),
+    file: fileName,
     size,
     records,
     lastValidEnd,
@@ -159,9 +166,17 @@ function inspectLevelDbLogFile(filePath) {
 }
 
 /**
- * Validates a Chromium LevelDB folder (CURRENT, MANIFEST-*, *.log).
+ * Inspects a Chromium LevelDB .log or MANIFEST-* file asynchronously without blocking Node's event loop.
  */
-function validateLevelDbDir(dirPath) {
+async function inspectLevelDbLogFile(filePath) {
+  const buf = await fsp.readFile(filePath);
+  return parseLevelDbLogBuffer(buf, path.basename(filePath));
+}
+
+/**
+ * Validates a Chromium LevelDB folder (CURRENT, MANIFEST-*, *.log) asynchronously.
+ */
+async function validateLevelDbDir(dirPath) {
   const result = {
     exists: false,
     healthy: false,
@@ -173,35 +188,41 @@ function validateLevelDbDir(dirPath) {
     totalBytes: 0,
   };
 
-  if (!fs.existsSync(dirPath)) return result;
+  if (!(await pathExists(dirPath))) return result;
   result.exists = true;
 
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await fsp.readdir(dirPath, { withFileTypes: true });
+  } catch (_) {
+    return result;
+  }
+
   for (const ent of entries) {
     if (!ent.isFile()) continue;
     const fp = path.join(dirPath, ent.name);
     try {
-      const st = fs.statSync(fp);
+      const st = await fsp.stat(fp);
       result.totalBytes += st.size;
       if (ent.name.endsWith('.ldb')) result.ldbCount++;
     } catch (_) {}
   }
 
   const currentFile = path.join(dirPath, 'CURRENT');
-  if (!fs.existsSync(currentFile)) {
+  if (!(await pathExists(currentFile))) {
     result.reason = 'missing_CURRENT';
     return result;
   }
 
-  const manifestName = fs.readFileSync(currentFile, 'utf8').trim();
+  const manifestName = (await fsp.readFile(currentFile, 'utf8')).trim();
   result.currentManifest = manifestName;
   const manifestPath = path.join(dirPath, manifestName);
-  if (!manifestName || !fs.existsSync(manifestPath)) {
+  if (!manifestName || !(await pathExists(manifestPath))) {
     result.reason = 'missing_MANIFEST';
     return result;
   }
 
-  const mCheck = inspectLevelDbLogFile(manifestPath);
+  const mCheck = await inspectLevelDbLogFile(manifestPath);
   result.manifestCheck = mCheck;
   if (mCheck.corruptedAt !== -1 || mCheck.records === 0) {
     result.reason = 'corrupt_MANIFEST';
@@ -214,11 +235,12 @@ function validateLevelDbDir(dirPath) {
     .sort();
 
   for (const lf of logFiles) {
-    const lc = inspectLevelDbLogFile(path.join(dirPath, lf));
+    const lc = await inspectLevelDbLogFile(path.join(dirPath, lf));
     result.logChecks.push(lc);
     if (lc.corruptedAt !== -1) {
       result.reason = `corrupt_log:${lf}`;
     }
+    await yieldEventLoop();
   }
 
   if (result.reason === 'missing') {
@@ -228,16 +250,18 @@ function validateLevelDbDir(dirPath) {
   return result;
 }
 
-function getDirStats(dirPath) {
+async function getDirStats(dirPath) {
   let bytes = 0;
   let files = 0;
-  if (!fs.existsSync(dirPath)) return { bytes, files };
+  if (!(await pathExists(dirPath))) return { bytes, files };
   const stack = [dirPath];
+  let visited = 0;
+
   while (stack.length > 0) {
     const cur = stack.pop();
     let entries;
     try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
+      entries = await fsp.readdir(cur, { withFileTypes: true });
     } catch (_) {
       continue;
     }
@@ -247,21 +271,27 @@ function getDirStats(dirPath) {
         stack.push(full);
       } else if (ent.isFile()) {
         try {
-          bytes += fs.statSync(full).size;
+          bytes += (await fsp.stat(full)).size;
           files++;
         } catch (_) {}
+      }
+      visited++;
+      if (visited % 40 === 0) {
+        await yieldEventLoop();
       }
     }
   }
   return { bytes, files };
 }
 
-function getIndexedDbStats(profileDir) {
+async function getIndexedDbStats(profileDir) {
   const idbRoot = path.join(profileDir, 'Default', 'IndexedDB');
   const levelDbDir = path.join(idbRoot, 'https_web.whatsapp.com_0.indexeddb.leveldb');
   const blobDir = path.join(idbRoot, 'https_web.whatsapp.com_0.indexeddb.blob');
-  const levelStats = getDirStats(levelDbDir);
-  const blobStats = getDirStats(blobDir);
+  const [levelStats, blobStats] = await Promise.all([
+    getDirStats(levelDbDir),
+    getDirStats(blobDir),
+  ]);
   return {
     levelDbDir,
     blobDir,
@@ -273,7 +303,8 @@ function getIndexedDbStats(profileDir) {
 
 /**
  * Auth-critical relative subpaths inside a Chromium LocalAuth userDataDir.
- * Caches/GPUCache/Code Cache/Crashpad are intentionally omitted for fast cold snapshots.
+ * Includes root Local State (Windows DPAPI os_crypt key) and Service Worker registration DB
+ * while skipping multi-thousand-file Service Worker CacheStorage/ScriptCache blobs.
  */
 const AUTH_ESSENTIAL_DIRS = [
   path.join('Default', 'IndexedDB'),
@@ -281,16 +312,17 @@ const AUTH_ESSENTIAL_DIRS = [
   path.join('Default', 'WebStorage'),
   path.join('Default', 'Session Storage'),
   path.join('Default', 'Network'),
+  path.join('Default', 'Service Worker', 'Database'),
 ];
 
 const AUTH_ESSENTIAL_FILES = [
-  path.join('Default', 'Cookies'),
+  'Local State',
   path.join('Default', 'Preferences'),
   path.join('Default', 'Secure Preferences'),
 ];
 
-function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true });
+async function ensureDir(dirPath) {
+  await fsp.mkdir(dirPath, { recursive: true });
 }
 
 function isTransientFileSkip(name) {
@@ -303,14 +335,15 @@ function isTransientFileSkip(name) {
 }
 
 /**
- * Incrementally mirrors srcDir -> dstDir (skipping LOCK/Singleton* and unchanged files).
+ * Non-blocking differential directory mirror from srcDir -> dstDir.
  */
-function syncDirDifferential(srcDir, dstDir) {
-  if (!fs.existsSync(srcDir)) return;
-  ensureDir(dstDir);
+async function syncDirDifferential(srcDir, dstDir) {
+  if (!(await pathExists(srcDir))) return;
+  await ensureDir(dstDir);
 
-  const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
+  const srcEntries = await fsp.readdir(srcDir, { withFileTypes: true });
   const srcNames = new Set();
+  let ops = 0;
 
   for (const ent of srcEntries) {
     if (isTransientFileSkip(ent.name)) continue;
@@ -319,18 +352,18 @@ function syncDirDifferential(srcDir, dstDir) {
     const dPath = path.join(dstDir, ent.name);
 
     if (ent.isDirectory()) {
-      syncDirDifferential(sPath, dPath);
+      await syncDirDifferential(sPath, dPath);
     } else if (ent.isFile()) {
       let sStat;
       try {
-        sStat = fs.statSync(sPath);
+        sStat = await fsp.stat(sPath);
       } catch (_) {
         continue;
       }
       let needCopy = true;
-      if (fs.existsSync(dPath)) {
+      if (await pathExists(dPath)) {
         try {
-          const dStat = fs.statSync(dPath);
+          const dStat = await fsp.stat(dPath);
           if (
             dStat.isFile() &&
             dStat.size === sStat.size &&
@@ -341,32 +374,38 @@ function syncDirDifferential(srcDir, dstDir) {
         } catch (_) {}
       }
       if (needCopy) {
-        ensureDir(path.dirname(dPath));
-        fs.copyFileSync(sPath, dPath);
+        await ensureDir(path.dirname(dPath));
+        await fsp.copyFile(sPath, dPath);
         try {
-          fs.utimesSync(dPath, sStat.atime, sStat.mtime);
+          await fsp.utimes(dPath, sStat.atime, sStat.mtime);
         } catch (_) {}
       }
+    }
+
+    ops++;
+    if (ops % 20 === 0) {
+      await yieldEventLoop();
     }
   }
 
   // Prune files removed by LevelDB compaction in dstDir
-  if (fs.existsSync(dstDir)) {
-    for (const dEnt of fs.readdirSync(dstDir, { withFileTypes: true })) {
+  if (await pathExists(dstDir)) {
+    const dstEntries = await fsp.readdir(dstDir, { withFileTypes: true });
+    for (const dEnt of dstEntries) {
       if (!srcNames.has(dEnt.name)) {
         try {
-          fs.rmSync(path.join(dstDir, dEnt.name), { recursive: true, force: true });
+          await fsp.rm(path.join(dstDir, dEnt.name), { recursive: true, force: true });
         } catch (_) {}
       }
     }
   }
 }
 
-function readActiveBackupMeta(backupSessionDir) {
+async function readActiveBackupMeta(backupSessionDir) {
   const pointerPath = path.join(backupSessionDir, 'active_slot.json');
-  if (!fs.existsSync(pointerPath)) return null;
+  if (!(await pathExists(pointerPath))) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
+    const parsed = JSON.parse(await fsp.readFile(pointerPath, 'utf8'));
     if (parsed && (parsed.slot === 'slot_a' || parsed.slot === 'slot_b')) {
       return parsed;
     }
@@ -374,9 +413,9 @@ function readActiveBackupMeta(backupSessionDir) {
   return null;
 }
 
-function resolveBestBackupSlotDir(backupSessionDir) {
-  if (!fs.existsSync(backupSessionDir)) return null;
-  const meta = readActiveBackupMeta(backupSessionDir);
+async function resolveBestBackupSlotDir(backupSessionDir) {
+  if (!(await pathExists(backupSessionDir))) return null;
+  const meta = await readActiveBackupMeta(backupSessionDir);
   const candidates = [];
   if (meta) {
     candidates.push({ dir: path.join(backupSessionDir, meta.slot), meta });
@@ -386,12 +425,11 @@ function resolveBestBackupSlotDir(backupSessionDir) {
     candidates.push({ dir: path.join(backupSessionDir, 'slot_a'), meta: null });
     candidates.push({ dir: path.join(backupSessionDir, 'slot_b'), meta: null });
   }
-  // Legacy flat backup fallback
   candidates.push({ dir: backupSessionDir, meta: null });
 
   for (const cand of candidates) {
     const idbDir = path.join(cand.dir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
-    const check = validateLevelDbDir(idbDir);
+    const check = await validateLevelDbDir(idbDir);
     if (check.healthy) {
       return { slotDir: cand.dir, meta: cand.meta, check };
     }
@@ -400,21 +438,21 @@ function resolveBestBackupSlotDir(backupSessionDir) {
 }
 
 /**
- * Commits a cold verified A/B snapshot while Chromium is closed (0 file locks).
+ * Commits an async cold verified A/B snapshot while Chromium is closed (0 file locks).
  */
-function commitColdSessionBackup(profileDir, backupBaseDir, sessionName) {
+async function commitColdSessionBackup(profileDir, backupBaseDir, sessionName) {
   try {
-    if (!fs.existsSync(profileDir)) return { ok: false, reason: 'profile_missing' };
+    if (!(await pathExists(profileDir))) return { ok: false, reason: 'profile_missing' };
 
-    const stats = getIndexedDbStats(profileDir);
-    const idbCheck = validateLevelDbDir(stats.levelDbDir);
-    const lsCheck = validateLevelDbDir(path.join(profileDir, 'Default', 'Local Storage', 'leveldb'));
+    const stats = await getIndexedDbStats(profileDir);
+    const idbCheck = await validateLevelDbDir(stats.levelDbDir);
+    const lsCheck = await validateLevelDbDir(path.join(profileDir, 'Default', 'Local Storage', 'leveldb'));
     if (!idbCheck.healthy || !lsCheck.healthy) {
       return { ok: false, reason: `unhealthy_source:${idbCheck.reason}/${lsCheck.reason}` };
     }
 
     const backupSessionDir = path.join(backupBaseDir, `session-${sessionName}`);
-    const existingMeta = readActiveBackupMeta(backupSessionDir);
+    const existingMeta = await readActiveBackupMeta(backupSessionDir);
     if (
       existingMeta &&
       existingMeta.indexedDbBytes > 2 * 1024 * 1024 &&
@@ -423,25 +461,24 @@ function commitColdSessionBackup(profileDir, backupBaseDir, sessionName) {
       return { ok: false, reason: 'refusing_to_overwrite_healthy_backup_with_shrunk_idb' };
     }
 
-    ensureDir(backupSessionDir);
+    await ensureDir(backupSessionDir);
     const targetSlot = existingMeta && existingMeta.slot === 'slot_a' ? 'slot_b' : 'slot_a';
     const targetDir = path.join(backupSessionDir, targetSlot);
 
     for (const relDir of AUTH_ESSENTIAL_DIRS) {
-      syncDirDifferential(path.join(profileDir, relDir), path.join(targetDir, relDir));
+      await syncDirDifferential(path.join(profileDir, relDir), path.join(targetDir, relDir));
     }
     for (const relFile of AUTH_ESSENTIAL_FILES) {
       const sFile = path.join(profileDir, relFile);
       const dFile = path.join(targetDir, relFile);
-      if (fs.existsSync(sFile)) {
-        ensureDir(path.dirname(dFile));
-        fs.copyFileSync(sFile, dFile);
+      if (await pathExists(sFile)) {
+        await ensureDir(path.dirname(dFile));
+        await fsp.copyFile(sFile, dFile);
       }
     }
 
-    // Verify target slot before committing atomic pointer
     const dstIdbDir = path.join(targetDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
-    const dstCheck = validateLevelDbDir(dstIdbDir);
+    const dstCheck = await validateLevelDbDir(dstIdbDir);
     if (!dstCheck.healthy) {
       return { ok: false, reason: `target_verify_failed:${dstCheck.reason}` };
     }
@@ -455,8 +492,8 @@ function commitColdSessionBackup(profileDir, backupBaseDir, sessionName) {
     };
     const pointerTmp = path.join(backupSessionDir, 'active_slot.json.tmp');
     const pointerFinal = path.join(backupSessionDir, 'active_slot.json');
-    fs.writeFileSync(pointerTmp, JSON.stringify(nextMeta, null, 2), 'utf8');
-    fs.renameSync(pointerTmp, pointerFinal);
+    await fsp.writeFile(pointerTmp, JSON.stringify(nextMeta, null, 2), 'utf8');
+    await fsp.rename(pointerTmp, pointerFinal);
 
     return { ok: true, slot: targetSlot, ...nextMeta };
   } catch (err) {
@@ -464,30 +501,36 @@ function commitColdSessionBackup(profileDir, backupBaseDir, sessionName) {
   }
 }
 
-function quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, tag = 'corrupt') {
+async function quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, tag = 'corrupt') {
   try {
-    if (!fs.existsSync(profileDir)) return null;
-    ensureDir(quarantineBaseDir);
+    if (!(await pathExists(profileDir))) return null;
+    await ensureDir(quarantineBaseDir);
     const qDir = path.join(quarantineBaseDir, `session-${sessionName}-${tag}-${Date.now()}`);
-    ensureDir(qDir);
+    await ensureDir(qDir);
 
     for (const relDir of AUTH_ESSENTIAL_DIRS) {
       const s = path.join(profileDir, relDir);
-      if (fs.existsSync(s)) {
-        syncDirDifferential(s, path.join(qDir, relDir));
+      if (await pathExists(s)) {
+        await syncDirDifferential(s, path.join(qDir, relDir));
+      }
+    }
+    for (const relFile of AUTH_ESSENTIAL_FILES) {
+      const sFile = path.join(profileDir, relFile);
+      const dFile = path.join(qDir, relFile);
+      if (await pathExists(sFile)) {
+        await ensureDir(path.dirname(dFile));
+        await fsp.copyFile(sFile, dFile);
       }
     }
 
-    // Keep only the 2 most recent quarantine directories per session
     const prefix = `session-${sessionName}-`;
-    const allQ = fs
-      .readdirSync(quarantineBaseDir)
+    const allQ = (await fsp.readdir(quarantineBaseDir))
       .filter((n) => n.startsWith(prefix))
       .sort()
       .reverse();
     for (const oldName of allQ.slice(2)) {
       try {
-        fs.rmSync(path.join(quarantineBaseDir, oldName), { recursive: true, force: true });
+        await fsp.rm(path.join(quarantineBaseDir, oldName), { recursive: true, force: true });
       } catch (_) {}
     }
     return qDir;
@@ -497,36 +540,36 @@ function quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, t
 }
 
 /**
- * Restores auth-critical profile directories from the committed A/B cold backup.
+ * Restores auth-critical profile directories asynchronously from the committed A/B cold backup.
  */
-function restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir = null) {
+async function restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir = null) {
   const backupSessionDir = path.join(backupBaseDir, `session-${sessionName}`);
-  const resolved = resolveBestBackupSlotDir(backupSessionDir);
+  const resolved = await resolveBestBackupSlotDir(backupSessionDir);
   if (!resolved) {
     return { restored: false, reason: 'no_valid_backup_available' };
   }
 
-  if (quarantineBaseDir && fs.existsSync(profileDir)) {
-    quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, 'pre_restore');
+  if (quarantineBaseDir && (await pathExists(profileDir))) {
+    await quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, 'pre_restore');
   }
 
-  ensureDir(profileDir);
+  await ensureDir(profileDir);
   for (const relDir of AUTH_ESSENTIAL_DIRS) {
     const bDir = path.join(resolved.slotDir, relDir);
     const pDir = path.join(profileDir, relDir);
-    if (fs.existsSync(bDir)) {
+    if (await pathExists(bDir)) {
       try {
-        fs.rmSync(pDir, { recursive: true, force: true });
+        await fsp.rm(pDir, { recursive: true, force: true });
       } catch (_) {}
-      syncDirDifferential(bDir, pDir);
+      await syncDirDifferential(bDir, pDir);
     }
   }
   for (const relFile of AUTH_ESSENTIAL_FILES) {
     const bFile = path.join(resolved.slotDir, relFile);
     const pFile = path.join(profileDir, relFile);
-    if (fs.existsSync(bFile)) {
-      ensureDir(path.dirname(pFile));
-      fs.copyFileSync(bFile, pFile);
+    if (await pathExists(bFile)) {
+      await ensureDir(path.dirname(pFile));
+      await fsp.copyFile(bFile, pFile);
     }
   }
 
@@ -538,46 +581,47 @@ function restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantin
 }
 
 /**
- * Pre-launch LevelDB CRC32C check, torn-tail truncation repair, and A/B rollback.
+ * Asynchronous pre-launch LevelDB CRC32C check, torn-tail truncation repair, and A/B rollback.
  */
-function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName, options = {}) {
+async function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName, options = {}) {
   const { quarantineBaseDir = null, forceRollbackIfBackupExists = false } = options;
   const backupSessionDir = path.join(backupBaseDir, `session-${sessionName}`);
-  const backupMeta = readActiveBackupMeta(backupSessionDir);
+  const backupMeta = await readActiveBackupMeta(backupSessionDir);
 
-  if (!fs.existsSync(profileDir)) {
-    if (backupMeta || resolveBestBackupSlotDir(backupSessionDir)) {
-      const r = restoreFromColdBackup(profileDir, backupBaseDir, sessionName, null);
+  if (!(await pathExists(profileDir))) {
+    if (backupMeta || (await resolveBestBackupSlotDir(backupSessionDir))) {
+      const r = await restoreFromColdBackup(profileDir, backupBaseDir, sessionName, null);
       return { action: r.restored ? 'restored_missing_profile' : 'new_profile', healthy: true, detail: r };
     }
     return { action: 'new_profile', healthy: true };
   }
 
-  if (forceRollbackIfBackupExists && resolveBestBackupSlotDir(backupSessionDir)) {
-    const r = restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
+  if (forceRollbackIfBackupExists && (await resolveBestBackupSlotDir(backupSessionDir))) {
+    const r = await restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
     return { action: r.restored ? 'forced_rollback' : 'none', healthy: r.restored, detail: r };
   }
 
-  const stats = getIndexedDbStats(profileDir);
+  const stats = await getIndexedDbStats(profileDir);
   const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
-  const idbCheck = validateLevelDbDir(stats.levelDbDir);
-  const lsCheck = validateLevelDbDir(lsDir);
+  const [idbCheck, lsCheck] = await Promise.all([
+    validateLevelDbDir(stats.levelDbDir),
+    validateLevelDbDir(lsDir),
+  ]);
 
-  // Detect browser-wiped IndexedDB (e.g. collapsed from 100+ MB to <1 MB fresh empty store)
+  // Trigger auto-rollback ONLY when IndexedDB truly vanished or collapsed to near-empty (< 64 KB & <= 1 LDB)
   const idbSuspiciouslyWiped =
     backupMeta &&
     backupMeta.indexedDbBytes > 2 * 1024 * 1024 &&
-    stats.indexedDbBytes < Math.max(768 * 1024, backupMeta.indexedDbBytes * 0.12) &&
-    idbCheck.ldbCount <= 2;
+    stats.indexedDbBytes < 64 * 1024 &&
+    idbCheck.ldbCount <= 1;
 
   if (idbSuspiciouslyWiped) {
-    const r = restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
+    const r = await restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
     if (r.restored) {
       return { action: 'restored_wiped_idb', healthy: true, detail: r };
     }
   }
 
-  // Attempt surgical tail truncation if MANIFEST is valid and only *.log has a torn tail
   const repairedLogs = [];
   let unrepairable = false;
 
@@ -595,9 +639,9 @@ function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName,
         const logPath = path.join(dir, lc.file);
         if (lc.lastValidEnd >= 0 && lc.lastValidEnd < lc.size) {
           if (quarantineBaseDir) {
-            quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, 'tail_repair');
+            await quarantineProfileSnapshot(profileDir, quarantineBaseDir, sessionName, 'tail_repair');
           }
-          fs.truncateSync(logPath, lc.lastValidEnd);
+          await fsp.truncate(logPath, lc.lastValidEnd);
           repairedLogs.push({ file: lc.file, originalSize: lc.size, truncatedTo: lc.lastValidEnd });
         } else {
           unrepairable = true;
@@ -607,7 +651,7 @@ function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName,
   }
 
   if (unrepairable) {
-    const r = restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
+    const r = await restoreFromColdBackup(profileDir, backupBaseDir, sessionName, quarantineBaseDir);
     return {
       action: r.restored ? 'restored_severe_corruption' : 'corrupt_no_backup',
       healthy: r.restored,
@@ -619,7 +663,6 @@ function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName,
     return { action: 'tail_truncated', healthy: true, repairedLogs };
   }
 
-  // Fresh/unlinked folder with no DB yet is normal pre-QR state
   const healthyNow = (!idbCheck.exists && !lsCheck.exists) || (idbCheck.healthy && lsCheck.healthy);
   return {
     action: healthyNow ? 'healthy' : 'unpaired_or_incomplete',
@@ -629,47 +672,52 @@ function validateAndRepairSessionProfile(profileDir, backupBaseDir, sessionName,
 }
 
 /**
- * Removes stale Chromium singleton lock files and disposable crash artifacts.
- * Preserves IndexedDB, Local Storage, WebStorage, Code Cache, and Service Worker.
+ * Removes stale Chromium singleton locks AND open-tab restore files (Default/Sessions)
+ * after crashes/restarts so Chrome never restores duplicate WhatsApp tabs alongside
+ * Puppeteer's controlled tab, while preserving IndexedDB, LocalStorage, Service Worker,
+ * Cookies, and GPUCache intact.
  */
-function cleanStaleProfileLocks(profileDir) {
+async function cleanStaleProfileLocks(profileDir) {
   const removals = [
-    { p: path.join(profileDir, 'Default', 'Sessions'), recursive: true },
-    { p: path.join(profileDir, 'SingletonLock'), recursive: false },
-    { p: path.join(profileDir, 'SingletonCookie'), recursive: false },
-    { p: path.join(profileDir, 'SingletonSocket'), recursive: false },
-    { p: path.join(profileDir, 'Crashpad', 'reports'), recursive: true },
-    { p: path.join(profileDir, 'Default', 'GPUCache'), recursive: true },
+    path.join(profileDir, 'SingletonLock'),
+    path.join(profileDir, 'SingletonCookie'),
+    path.join(profileDir, 'SingletonSocket'),
+    path.join(profileDir, 'Crashpad', 'reports'),
+    path.join(profileDir, 'Default', 'Sessions'),
   ];
 
-  for (const item of removals) {
+  for (const itemPath of removals) {
     try {
-      if (fs.existsSync(item.p)) {
-        fs.rmSync(item.p, { recursive: item.recursive, force: true });
+      if (await pathExists(itemPath)) {
+        await fsp.rm(itemPath, { recursive: true, force: true });
       }
     } catch (_) {}
   }
 }
 
 /**
- * Keeps only the newest N cached WhatsApp Web HTML files in .wwebjs_cache.
+ * Keeps only the newest N cached WhatsApp Web HTML files if cache dir exists.
  */
-function pruneWwebjsCache(cacheDir, keepCount = 5) {
+async function pruneWwebjsCache(cacheDir, keepCount = 5) {
   try {
-    if (!fs.existsSync(cacheDir)) return 0;
-    const htmlFiles = fs
-      .readdirSync(cacheDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.endsWith('.html'))
-      .map((e) => {
+    if (!(await pathExists(cacheDir))) return 0;
+    const entries = await fsp.readdir(cacheDir, { withFileTypes: true });
+    const htmlFiles = [];
+    for (const e of entries) {
+      if (e.isFile() && e.name.endsWith('.html')) {
         const full = path.join(cacheDir, e.name);
-        return { full, mtimeMs: fs.statSync(full).mtimeMs };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        try {
+          const st = await fsp.stat(full);
+          htmlFiles.push({ full, mtimeMs: st.mtimeMs });
+        } catch (_) {}
+      }
+    }
+    htmlFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
     let removed = 0;
     for (const item of htmlFiles.slice(keepCount)) {
       try {
-        fs.unlinkSync(item.full);
+        await fsp.unlink(item.full);
         removed++;
       } catch (_) {}
     }
@@ -680,11 +728,21 @@ function pruneWwebjsCache(cacheDir, keepCount = 5) {
 }
 
 /**
- * Auto-grants navigator.storage.persist() and persisted() in automated Puppeteer
- * Chromium on Windows so WhatsApp Web stops purging IndexedDB & redirecting to post_logout=1.
+ * Runs inside page.evaluateOnNewDocument before WhatsApp Web scripts execute:
+ * 1. Sets WhatsApp Web native Dark Mode by default on new profiles (without overriding explicit user light theme).
+ * 2. Grants navigator.storage.persist()/persisted() so Chromium never evicts origin IndexedDB under storage pressure.
  */
-function getStoragePersistInitScript() {
+function getBrowserInitScript() {
   return () => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        if (window.localStorage.getItem('theme') === null) {
+          window.localStorage.setItem('theme', '"dark"');
+          window.localStorage.setItem('system-theme-mode', 'false');
+        }
+      }
+    } catch (_) {}
+
     try {
       if (typeof navigator !== 'undefined' && navigator.storage) {
         const storage = navigator.storage;
@@ -733,8 +791,8 @@ function getStoragePersistInitScript() {
 }
 
 /**
- * Subclasses LocalAuth so transient post_logout=1 / crash redirects NEVER delete
- * the session profile folder unless an explicit user logout/delete was requested.
+ * Subclasses LocalAuth so transient disconnects NEVER delete the session profile folder
+ * unless an explicit user logout or delete was requested.
  */
 class ResilientLocalAuth extends LocalAuth {
   constructor(options = {}) {
@@ -748,7 +806,7 @@ class ResilientLocalAuth extends LocalAuth {
     if (!this.allowExplicitLogout) {
       this.blockedLogoutCount++;
       const label = this.clientId ? `session-${this.clientId}` : 'session';
-      console.warn(`🛡️ [ResilientLocalAuth] Blocked automatic profile wipe on spurious LOGOUT for [${label}]`);
+      console.warn(`🛡️ [ResilientLocalAuth] Blocked automatic profile wipe on unexpected LOGOUT for [${label}]`);
       if (this.onAutoLogoutBlocked) {
         try {
           await this.onAutoLogoutBlocked(this.userDataDir);
@@ -772,39 +830,44 @@ class ResilientLocalAuth extends LocalAuth {
   }
 }
 
-const CLIENT_PROTOCOL_TIMEOUT_MS = 300000;
+const CLIENT_PROTOCOL_TIMEOUT_MS = 420000;
+
+/**
+ * Checks whether a verified healthy cold A/B backup already exists within maxAgeMs
+ * so clean restarts skip redundant 100+ MB HDD copies before Chromium boots.
+ */
+async function shouldRunPreLaunchColdBackup(backupBaseDir, sessionName, maxAgeMs = 2 * 60 * 60 * 1000) {
+  const backupSessionDir = path.join(backupBaseDir, `session-${sessionName}`);
+  const meta = await readActiveBackupMeta(backupSessionDir);
+  if (!meta || !meta.committedAt || (Date.now() - meta.committedAt) >= maxAgeMs) {
+    return true;
+  }
+  const best = await resolveBestBackupSlotDir(backupSessionDir);
+  return !best;
+}
+
+/**
+ * Strips Puppeteer automation/throttling flags while retaining Puppeteer's
+ * background-networking and sync suppression so Chrome never shows
+ * "launch when Windows starts" promo banners or performs background updater pings.
+ */
+const IGNORED_PUPPETEER_DEFAULT_ARGS = [
+  '--enable-automation',
+  '--disable-hang-monitor',
+  '--disable-ipc-flooding-protection',
+  '--disable-dev-shm-usage',
+];
 
 function getChromeLaunchArgs() {
   return [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
     '--no-first-run',
-    '--disable-blink-features=AutomationControlled',
-    '--disable-background-networking',
-    '--disable-component-update',
-    '--disable-domain-reliability',
-    '--disable-client-side-phishing-detection',
-    '--disable-hang-monitor',
-    '--autoplay-policy=user-gesture-required',
-    '--no-pings',
-    '--disable-background-timer-throttling',
-    '--disable-backgrounding-occluded-windows',
-    '--disable-renderer-backgrounding',
-    '--disable-ipc-flooding-protection',
+    '--no-default-browser-check',
     '--no-restore-session-state',
     '--disable-session-crashed-bubble',
     '--hide-crash-restore-bubble',
-    '--no-default-browser-check',
-    '--js-flags=--max-old-space-size=1536',
-    '--disk-cache-size=314572800',
-    '--media-cache-size=157286400',
+    '--disk-cache-size=157286400',
+    '--media-cache-size=104857600',
     '--disable-features=MemorySaverMode',
-    '--disable-extensions',
-    '--disable-sync',
-    '--disable-default-apps',
-    '--disable-translate',
-    '--metrics-recording-only',
     ...(process.env.WA_DISABLE_GPU_RASTER === '1' ? ['--disable-gpu-rasterization'] : []),
   ];
 }
@@ -813,6 +876,7 @@ function createPuppeteerClientOptions({ userDataDir } = {}) {
   const opts = {
     headless: false,
     protocolTimeout: CLIENT_PROTOCOL_TIMEOUT_MS,
+    ignoreDefaultArgs: [...IGNORED_PUPPETEER_DEFAULT_ARGS],
     args: getChromeLaunchArgs(),
   };
   if (userDataDir) {
@@ -823,6 +887,7 @@ function createPuppeteerClientOptions({ userDataDir } = {}) {
 
 module.exports = {
   CLIENT_PROTOCOL_TIMEOUT_MS,
+  IGNORED_PUPPETEER_DEFAULT_ARGS,
   getChromeLaunchArgs,
   createPuppeteerClientOptions,
   crc32c,
@@ -831,11 +896,13 @@ module.exports = {
   inspectLevelDbLogFile,
   validateLevelDbDir,
   getIndexedDbStats,
+  shouldRunPreLaunchColdBackup,
   commitColdSessionBackup,
   restoreFromColdBackup,
   validateAndRepairSessionProfile,
   cleanStaleProfileLocks,
   pruneWwebjsCache,
-  getStoragePersistInitScript,
+  getBrowserInitScript,
+  getStoragePersistInitScript: getBrowserInitScript,
   ResilientLocalAuth,
 };

@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QWidget
 )
 from PyQt6.QtCore import Qt, pyqtSignal
+import threading
 from ui.theme import COLOR_DARK_BG, COLOR_BORDER_SUBDUED
 import database as db
 
@@ -9,9 +10,12 @@ import database as db
 class SidebarNavWidget(QFrame):
     page_changed = pyqtSignal(int)
     global_toggle_changed = pyqtSignal(bool)
+    _accounts_status_loaded = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._status_refresh_in_flight = False
+        self._accounts_status_loaded.connect(self._apply_session_status)
         self.setStyleSheet(f"QFrame {{ background-color: {COLOR_DARK_BG}; border-right: 1px solid {COLOR_BORDER_SUBDUED}; }}")
         self.setFixedWidth(220)
 
@@ -110,9 +114,27 @@ class SidebarNavWidget(QFrame):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-    def update_session_status(self, status: str = None):
+    def update_session_status(self, status: str = None, accounts: list = None):
         """Multi-account system status checker: green if AT LEAST ONE account is WORKING."""
-        accounts = db.get_all_accounts()
+        if accounts is not None:
+            self._apply_session_status(accounts)
+            return
+
+        if self._status_refresh_in_flight:
+            return
+        self._status_refresh_in_flight = True
+
+        def worker():
+            try:
+                accs = db.get_all_accounts()
+            except Exception:
+                accs = []
+            self._accounts_status_loaded.emit(accs)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_session_status(self, accounts: list):
+        self._status_refresh_in_flight = False
         working = [a for a in accounts if a.get("status", "").upper() in ("WORKING", "CONNECTED")]
         starting = [a for a in accounts if a.get("status", "").upper() in ("STARTING", "SCAN_QR_CODE")]
 
@@ -139,23 +161,9 @@ class SidebarNavWidget(QFrame):
         self.global_toggle_changed.emit(self._is_global_on)
 
     def _exit_app(self):
-        import os
-        import sys
         from PyQt6.QtWidgets import QApplication
-        from waha_launcher import WAHALauncher
-        import database as db
-
-        try:
-            db.clear_activity_logs()
-        except Exception:
-            pass
-
-        w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
-        try:
-            port = int(w_url.split(":")[-1])
-        except Exception:
-            port = 3000
-
-        WAHALauncher.stop_waha_engine(port=port)
-        QApplication.quit()
-        os._exit(0)
+        win = self.window()
+        if win is not None:
+            win.close()
+        else:
+            QApplication.quit()

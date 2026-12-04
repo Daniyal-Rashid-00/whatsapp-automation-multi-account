@@ -51,17 +51,17 @@ def test_rule_matching_with_session_normalization():
 
 def test_prefilter_does_not_drop_inquiries():
     # Inquiries mentioning cities or near should NOT be dropped as addresses
-    assert _should_prefilter_message("kya lahore near gulberg delivery ho jaye gi?", is_voice=False) is None
-    assert _should_prefilter_message("gujranwala delivery charges kitne hain?", is_voice=False) is None
-    assert _should_prefilter_message("karachi deliver karte ho?", is_voice=False) is None
+    assert _should_prefilter_message("kya lahore near gulberg delivery ho jaye gi?") is None
+    assert _should_prefilter_message("gujranwala delivery charges kitne hain?") is None
+    assert _should_prefilter_message("karachi deliver karte ho?") is None
 
     # Pure acknowledgements SHOULD still be dropped
-    assert _should_prefilter_message("ok", is_voice=False) == "pure acknowledgement"
-    assert _should_prefilter_message("theek hai thanks", is_voice=False) is not None
+    assert _should_prefilter_message("ok") == "pure acknowledgement"
+    assert _should_prefilter_message("theek hai thanks") is not None
 
     # Genuine address submissions SHOULD still be dropped
     real_addr = "house 14 street 2 near bilal masjid lahore 03001234567"
-    assert _should_prefilter_message(real_addr, is_voice=False) is not None
+    assert _should_prefilter_message(real_addr) is not None
 
 def test_ai_temperature_and_guidelines():
     req = build_llm_request(

@@ -1,3 +1,4 @@
+import logging
 import threading
 import httpx
 from PyQt6.QtWidgets import (
@@ -7,16 +8,19 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 import database as db
 from ui.widgets.toggle_switch import ToggleSwitch
+from waha_client import WAHAClient
 from waha_launcher import WAHALauncher
 
 
 class AccountsPage(QWidget):
-    qr_requested = pyqtSignal(str, str, bool)  # (session_name, qr_data_url, is_new_account)
+    _accounts_loaded = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
         self._last_session_names: list = []
+        self._refresh_in_flight = False
+        self._accounts_loaded.connect(self._apply_accounts_matrix)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -109,16 +113,35 @@ class AccountsPage(QWidget):
 
         self.refresh_accounts_matrix()
 
-    def refresh_accounts_matrix(self):
+    def refresh_accounts_matrix(self, accounts: list = None):
         """
-        Efficient 2-tier refresh:
+        Efficient 2-tier non-blocking refresh:
+        - Fetches account list on background thread so 4s timers never freeze Qt UI
         - Full rebuild only when account list structure changes
-        - Fast text-only update for status/phone/diagnostics every 4s
+        - Fast text-only update for status/phone/diagnostics
         """
-        if not self.isVisible():
+        if not self.isVisible() and accounts is None:
             return
 
-        accounts = db.get_all_accounts()
+        if accounts is not None:
+            self._apply_accounts_matrix(accounts)
+            return
+
+        if self._refresh_in_flight:
+            return
+        self._refresh_in_flight = True
+
+        def worker():
+            try:
+                accs = db.get_all_accounts()
+            except Exception:
+                accs = []
+            self._accounts_loaded.emit(accs)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_accounts_matrix(self, accounts: list):
+        self._refresh_in_flight = False
         session_names = [a["session_name"] for a in accounts]
 
         if session_names != self._last_session_names or self.table.rowCount() != len(accounts):
@@ -157,7 +180,16 @@ class AccountsPage(QWidget):
 
             # Col 4: Diagnostics
             last_err = acc.get("last_error") or ""
-            diag_text = last_err if last_err else ("● Operational" if status in ("WORKING", "CONNECTED") else "Idle / Offline")
+            if last_err:
+                diag_text = last_err
+            elif status in ("WORKING", "CONNECTED"):
+                diag_text = "● Operational"
+            elif status == "STARTING":
+                diag_text = "Connecting WhatsApp Web..."
+            elif status == "SCAN_QR_CODE":
+                diag_text = "Waiting for QR Scan..."
+            else:
+                diag_text = "Idle / Offline"
             if self.table.item(row, 4):
                 self.table.item(row, 4).setText(diag_text)
             else:
@@ -213,7 +245,16 @@ class AccountsPage(QWidget):
 
             # Col 4: Diagnostics
             last_err = acc.get("last_error") or ""
-            diag_text = last_err if last_err else ("● Operational" if status in ("WORKING", "CONNECTED") else "Idle / Offline")
+            if last_err:
+                diag_text = last_err
+            elif status in ("WORKING", "CONNECTED"):
+                diag_text = "● Operational"
+            elif status == "STARTING":
+                diag_text = "Connecting WhatsApp Web..."
+            elif status == "SCAN_QR_CODE":
+                diag_text = "Waiting for QR Scan..."
+            else:
+                diag_text = "Idle / Offline"
             self.table.setItem(row, 4, QTableWidgetItem(diag_text))
 
             # Col 5: Action Buttons (Well-spaced, non-overlapping)
@@ -367,8 +408,7 @@ class AccountsPage(QWidget):
         """Reloads the active WhatsApp Web tab to purge JavaScript heap and reclaim RAM without logging out."""
         def run_reload():
             client = WAHAClient()
-            import asyncio
-            ok = asyncio.run(client.reload_session(session_name))
+            ok = client.reload_session_sync(session_name)
             if ok:
                 logging.info(f"WhatsApp Web tab reloaded successfully for session [{session_name}].")
             else:
@@ -378,15 +418,17 @@ class AccountsPage(QWidget):
 
     def _start_session_background(self, session_name: str, force_new: bool = False):
         try:
+            from urllib.parse import urlparse
             w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
             try:
-                port = int(w_url.split(":")[-1])
+                port = urlparse(w_url).port or 3000
             except Exception:
                 port = 3000
             WAHALauncher.start_waha_engine(port=port)
             httpx.post(
                 f"{w_url}/api/sessions/start",
                 json={"session": session_name, "scan_qr": force_new, "force_new": force_new},
+                headers=WAHAClient()._get_headers(),
                 timeout=8.0
             )
         except Exception:
@@ -411,7 +453,12 @@ class AccountsPage(QWidget):
     def _logout_background(self, session_name: str):
         try:
             w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
-            httpx.post(f"{w_url}/api/sessions/logout", json={"session": session_name}, timeout=8.0)
+            httpx.post(
+                f"{w_url}/api/sessions/logout",
+                json={"session": session_name},
+                headers=WAHAClient()._get_headers(),
+                timeout=8.0
+            )
         except Exception:
             pass
 
@@ -438,31 +485,8 @@ class AccountsPage(QWidget):
     def _delete_background(self, session_name: str):
         try:
             w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
-            httpx.post(f"{w_url}/api/sessions/logout", json={"session": session_name}, timeout=4.0)
-            httpx.delete(f"{w_url}/api/sessions/{session_name}", timeout=8.0)
+            headers = WAHAClient()._get_headers()
+            httpx.post(f"{w_url}/api/sessions/logout", json={"session": session_name}, headers=headers, timeout=4.0)
+            httpx.delete(f"{w_url}/api/sessions/{session_name}", headers=headers, timeout=8.0)
         except Exception:
             pass
-
-    def _repair_session_action(self, session_name: str):
-        reply = QMessageBox.question(
-            self, "Repair Session Storage",
-            f"Repair Chromium LevelDB storage or restore clean backup for [{session_name}]?\n\n"
-            "This checks/truncates corrupt log tails or rolls back to your latest A/B snapshot without QR scan.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            try:
-                ok = db.repair_session_keys_in_place(session_name)
-                if ok:
-                    QMessageBox.information(
-                        self, "Repair Complete",
-                        f"Session [{session_name}] storage repair & restart triggered!\n\nNo QR scan required."
-                    )
-                else:
-                    QMessageBox.warning(
-                        self, "Repair Incomplete",
-                        f"Could not find an intact local store or A/B backup for [{session_name}]."
-                    )
-                self.refresh_accounts_matrix()
-            except Exception as e:
-                QMessageBox.warning(self, "Repair Failed", f"Could not repair session: {e}")

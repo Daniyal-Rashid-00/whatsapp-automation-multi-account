@@ -29,19 +29,19 @@ def setup_clean_db():
 
 def test_prefilter_drops_unambiguous_color_selections_only():
     # Pure color selections without questions should drop cleanly in 0ms
-    assert _should_prefilter_message("White", is_voice=False) is not None
-    assert _should_prefilter_message("black", is_voice=False) is not None
-    assert _should_prefilter_message("Black main", is_voice=False) is not None
-    assert _should_prefilter_message("White color", is_voice=False) is not None
-    assert _should_prefilter_message("Colour white", is_voice=False) is not None
-    assert _should_prefilter_message("Off white", is_voice=False) is not None
+    assert _should_prefilter_message("White") is not None
+    assert _should_prefilter_message("black") is not None
+    assert _should_prefilter_message("Black main") is not None
+    assert _should_prefilter_message("White color") is not None
+    assert _should_prefilter_message("Colour white") is not None
+    assert _should_prefilter_message("Off white") is not None
 
     # Color questions and inquiries MUST NOT be dropped
-    assert _should_prefilter_message("White ha?", is_voice=False) is None
-    assert _should_prefilter_message("Shawal colors kon sa ha?", is_voice=False) is None
-    assert _should_prefilter_message("Black milega kya?", is_voice=False) is None
-    assert _should_prefilter_message("Aur color available hain", is_voice=False) is None
-    assert _should_prefilter_message("Black colar ho or gold colar k name ho", is_voice=False) is None
+    assert _should_prefilter_message("White ha?") is None
+    assert _should_prefilter_message("Shawal colors kon sa ha?") is None
+    assert _should_prefilter_message("Black milega kya?") is None
+    assert _should_prefilter_message("Aur color available hain") is None
+    assert _should_prefilter_message("Black colar ho or gold colar k name ho") is None
 
 
 def test_bot_echo_guard_handles_race_without_dropping_human_followups():

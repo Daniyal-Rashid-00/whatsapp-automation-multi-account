@@ -1,294 +1,258 @@
 # CyberSolu Auto — Multi-Account WhatsApp Automation & AI CRM Suite
 
 <p align="center">
-  <b>Enterprise-Grade Multi-Account WhatsApp Business CRM, AI Voice Note Transcriber, Rule Studio, Catch-Up Studio, and Automated Contact Saver.</b>
+  <b>Local-First Multi-Account WhatsApp Business CRM, Keyword Rule Studio, 3-Tier AI Support Engine, Ignored Label Filter, Catch-Up Studio, and Sequential Contact Saver.</b>
 </p>
 
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"/></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 18+"/></a>
   <a href="https://pypi.org/project/PyQt6/"><img src="https://img.shields.io/badge/UI-PyQt6%20Desktop-41CD52?style=flat-square&logo=qt&logoColor=white" alt="PyQt6"/></a>
-  <a href="https://deepmind.google/technologies/gemini/"><img src="https://img.shields.io/badge/AI%20Engine-Gemini%203.5%20%7C%20OpenRouter%20%7C%20Groq-8E75B2?style=flat-square&logo=google&logoColor=white" alt="Gemini AI"/></a>
-  <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License"/></a>
+  <a href="https://deepmind.google/technologies/gemini/"><img src="https://img.shields.io/badge/AI%20Engine-Gemini%20%7C%20Groq%20%7C%20OpenRouter-8E75B2?style=flat-square&logo=google&logoColor=white" alt="AI Cascade"/></a>
+  <a href="https://www.sqlite.org/"><img src="https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL"/></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-73%20Passing-2ea44f?style=flat-square" alt="73 Passing Tests"/></a>
 </p>
 
 ---
 
-## 📌 Executive Summary & System Overview
+## Executive Summary & System Overview
 
-**CyberSolu Auto** is a production-grade, local-first **WhatsApp Automation and Customer Support CRM** engineered for e-commerce stores, digital agencies, and customer support desks operating in Pakistan and South Asia.
+**CyberSolu Auto** is a local-first **Multi-Account WhatsApp Automation and Customer Support CRM** built for e-commerce teams and customer support desks.
 
-It bridges **PyQt6 (Python)** on the desktop front end with an embedded **Node.js Puppeteer / WhatsApp Web Gateway (`whatsapp-web.js`)** on the back end, orchestrating multiple WhatsApp accounts simultaneously with:
-* Real-time message ingestion via local FastAPI webhook (`http://127.0.0.1:8000/webhook`).
-* SQLite Write-Ahead Logging (`WAL`) durable message queue with zero-polling event-driven dispatch.
-* Multi-account keyword rule matching engine with account-specific isolation.
-* 3-Tier Multi-Provider AI Cascade Engine (Google Gemini $\rightarrow$ OpenRouter $\rightarrow$ Groq Cloud) supporting Roman Urdu, standard Urdu, and English customer inquiries.
-* Sub-second WhatsApp voice note transcription via Groq Whisper Large V3 with Gemini multimodal fallback.
-* Catch-Up Studio to clear unread backlogs with multi-message thread context preservation.
-* Automated contact saving and sequential order numbering directly inside WhatsApp Web.
+It connects a **PyQt6 (Python)** desktop GUI and **FastAPI (`127.0.0.1:8000`)** ingestion/worker pipeline to an embedded **Node.js + Puppeteer / `whatsapp-web.js` Gateway (`localhost:3000`, `wa_web_engine/`)**, supporting:
+
+* Real-time inbound and outbound event ingestion via local FastAPI webhook (`POST /webhook`).
+* Durable SQLite `WAL` message queue (`nexus_automata.db`) dispatched via `asyncio.Event` wakeups (`4` concurrent workers) with `asyncio.to_thread(...)` non-blocking database access.
+* Multi-account keyword rule engine (`=`, `Like`, `Start with`, `End with`, `Contains`) with account-target isolation and rule media attachments.
+* 3-Tier Text AI Cascade (**Tier 1: Google Gemini** $\rightarrow$ **Tier 2: Groq Cloud** $\rightarrow$ **Tier 3: OpenRouter**) with confidence-gated structured JSON output, quoted-reply / prior-agent context awareness, and fail-closed leak sanitization. *(Inbound voice/audio transcription was removed in the December 2026 overhaul; Human VA outbound `fromMe` media/voice replies still trigger Human Takeover.)*
+* O(1) in-memory **Ignored WhatsApp Business Labels** gate (`wa_web_engine/label_filter.js`) that prevents automation in labeled chats (e.g., `Issue`).
+* **Catch-Up Studio** for scanning unread customer chats and aggregating multi-message customer bursts cleanly.
+* **Contact Saver** for labeling/renaming chats sequentially (`#2250`, `#2251`, ...) directly via WhatsApp Web with real abort cancellation (`POST /api/labels/save-contacts/abort`).
+* **HDD-Safe Chromium Persistence & Cold A/B Backups** (`wa_web_engine/session_resilience.js`) engineered for mechanical 7200 RPM HDDs and multi-account non-blocking launch.
 
 ---
 
-## 🏗️ Technical Architecture & Message Flow
+## Architecture & Message Processing Pipeline
 
 ```mermaid
 flowchart TD
-    Customer["Customer Inbound (Text or Voice)"] --> WWeb["WhatsApp Web Engine (Puppeteer / Node.js :3001)"]
-    WWeb -->|"HTTP POST /webhook (JSON + Audio Base64)"| FastAPI["FastAPI Ingestion Server (:8000)"]
-    FastAPI -->|"Deduplicate & Persist (WAL Mode)"| DB[("SQLite DB (nexus_automata.db)")]
-    DB --> Worker["Durable Queue Processor (Parallel Workers)"]
-    
-    Worker --> Prefilter{"Pre-Filter Check<br/>(Trivial Acks, Excluded Nos)"}
-    Prefilter -->|"Drop / Ignore"| Ignored["Update Queue: Ignored"]
+    Customer["Customer Message (Text)"] --> WWeb["wa_web_engine (Node.js / whatsapp-web.js :3000)"]
+    WWeb --> LabelGate{"Ignored Label / Group /<br/>5-Min Pre-Launch Cutoff?"}
+    LabelGate -->|"Skip"| DropEngine["Skipped at Gateway"]
+    LabelGate -->|"Forward"| FastAPI["FastAPI Webhook Server (127.0.0.1:8000/webhook)"]
+    FastAPI -->|"Echo Check + Deduplicate + Enqueue (WAL)"| DB[("SQLite DB (nexus_automata.db)")]
+    DB --> Worker["DurableQueueProcessor (4 asyncio workers)"]
+
+    Worker --> Prefilter{"Code Pre-Filter<br/>(Acks, Color Selection, Excluded No.)"}
+    Prefilter -->|"Drop"| Ignored["Queue Status: ignored"]
     Prefilter -->|"Proceed"| Takeover{"Human Takeover or<br/>Cooldown Active?"}
-    
+
     Takeover -->|"Active"| Ignored
     Takeover -->|"Clear"| RuleMatch{"Static Rule Match?"}
-    
-    RuleMatch -->|"Match Found"| RateGov["Send-Rate Governor & Anti-Repetition"]
-    RuleMatch -->|"No Match"| AICheck{"AI Master Switch ON?"}
-    
+
+    RuleMatch -->|"Match Found"| RateGov["Per-Account Rate Governor & Send"]
+    RuleMatch -->|"No Match"| AICheck{"AI Master / Fallback ON?"}
+
     AICheck -->|"OFF"| Ignored
-    AICheck -->|"ON"| Cascade["3-Tier AI Engine Cascade"]
-    
-    subgraph CascadeEngine["3-Tier AI Cascade & Voice Pipeline"]
-        Cascade --> Whisper["Groq Whisper Large V3 (Voice Transcription)"]
-        Whisper --> Tier1["Tier 1: Google Gemini (3 Slots, Alternating Turns)"]
-        Tier1 -->|"Failover"| Tier2["Tier 2: OpenRouter (Llama 3.3 70B / DeepSeek)"]
-        Tier2 -->|"Failover"| Tier3["Tier 3: Groq Cloud (Llama 3.3 70B Versatile)"]
+    AICheck -->|"ON"| Cascade["3-Tier AI Text Cascade"]
+
+    subgraph CascadeEngine["3-Tier AI Engine (Text + Structured JSON Gate)"]
+        Tier1["Tier 1: Google Gemini (Slots 1-3, response_schema JSON)"] -->|"Failover"| Tier2["Tier 2: Groq Cloud (Slot 5)"]
+        Tier2 -->|"Failover"| Tier3["Tier 3: OpenRouter (Slot 4)"]
     end
-    
-    CascadeEngine --> AntiRepeat{"Recently Sent<br/>Same Reply?"}
+
+    Cascade --> CascadeEngine
+    CascadeEngine --> AntiRepeat{"Recently Sent Identical<br/>Reply (@lid / @c.us)?"}
     AntiRepeat -->|"Duplicate"| Ignored
     AntiRepeat -->|"Unique"| RateGov
-    
-    RateGov -->|"POST /api/sendText"| WWeb
-    WWeb --> Sent["Customer Receives WhatsApp Reply"]
-    Sent --> Mem["Record Reply Timestamp & Save Context Turn"]
+
+    RateGov -->|"POST /api/sendText / sendFile"| WWeb
+    WWeb --> Sent["Customer Receives Reply"]
+    Sent --> Mem["Post-Send record_send() + Cooldown + Conversation Turn"]
 ```
 
 ---
 
-## ⚡ Core Capabilities & Subsystems
+## Core Subsystems & Recent Architectural Changes
 
-### 1. Multi-Account WhatsApp Orchestration
-* Run independent sessions simultaneously (e.g. `account_gc` and `account_hg`) in isolated Chromium profiles.
-* Staggered startup (6-second delay) eliminates disk I/O and CPU contention during IndexedDB initialization.
-* Automated multi-device session restoration with zero token loss across app restarts.
+### 1. Natural Browser Persistence & HDD-Friendly Multi-Account Startup (`wa_web_engine/`)
+* **Non-Blocking Multi-Account Boot**: `POST /api/sessions/start` initializes session state immediately and runs Chromium launch asynchronously inside `sessionObj.launchPromise`, protected by a sequential `acquireLaunchSlot(90000)` mutex so Account 2+ queues cleanly without triggering `waha_client.py`'s HTTP timeout or leaving the desktop UI stuck in `STARTING`.
+* **Single-Tab Stability & Promo Suppression**: `IGNORED_PUPPETEER_DEFAULT_ARGS` strips `--enable-automation`, `--disable-hang-monitor`, `--disable-ipc-flooding-protection`, and `--disable-dev-shm-usage` while keeping `--no-restore-session-state`, `--disable-session-crashed-bubble`, `--hide-crash-restore-bubble`, `--disable-features=MemorySaverMode`, and Puppeteer's sync/background-networking suppression. `cleanStaleProfileLocks()` removes only crash lock files (`SingletonLock`, `SingletonCookie`, `SingletonSocket`) and stale tab restore files (`Default/Sessions`) so Chromium never restores duplicate tabs (`2+` tabs caused Puppeteer frame-detachment stalls).
+* **HDD Cache Bounds & Extended Protocol Timeout**: Bounded disk and media caches (`--disk-cache-size=157286400` / 150 MB and `--media-cache-size=104857600` / 100 MB) keep V8 JS heap uncapped while preventing unbounded mechanical-disk cache churn. `CLIENT_PROTOCOL_TIMEOUT_MS` is set to `420000` ms (`7` minutes) to survive slow HDD IndexedDB flushes.
+* **Cold A/B Session Backups & Recovery (`session_resilience.js`)**:
+  * Asynchronous `fs.promises` backups with `setImmediate` yields mirror critical Chrome identity state (`Default/Local Storage`, `Default/IndexedDB`, `Default/Service Worker/Database`, `Local State`, etc.) while skipping disposable multi-file `Service Worker/CacheStorage` blobs.
+  * `shouldRunPreLaunchColdBackup(backupBaseDir, sessionName, maxAgeMs = 2h)` skips redundant 100+ MB pre-launch cold backups when a verified healthy backup already exists within the last 2 hours.
+  * `ResilientLocalAuth` guards against transient WhatsApp/IndexedDB logout races, allows `1` startup timeout retry (`4000ms`) and `2` transient frame-detach retries (`2500ms`) after tearing down orphaned browsers, and injects default WhatsApp Web Dark Mode (`theme="dark"`, `system-theme-mode="false"`) on newly created profiles only.
 
-### 2. 3-Tier Multi-Provider AI Cascade Engine
-* **Tier 1 — Google Gemini**: 3 API key slots with round-robin rotation, using `gemini-3.5-flash-lite` for ultra-fast text replies and `gemini-3.5-flash` for audio fallback.
-* **Tier 2 — OpenRouter**: Failover slot utilizing open-source LLMs (`llama-3.3-70b-instruct` / `deepseek-chat`).
-* **Tier 3 — Groq Cloud**: Sub-second failover slot running `llama-3.3-70b-versatile` / `openai/gpt-oss-20b`.
-* **Voice Notes Pipeline**: Incoming `.ogg`/`.opus` voice notes are transcribed in ~0.3s via Groq Whisper Large V3 before reaching the prompt engine.
-* **Strict Role Turn Sanitizer**: Implements `build_gemini_contents()` to guarantee Gemini-compliant alternating turns (`user` $\rightarrow$ `model` $\rightarrow$ `user`), merging consecutive user turns and stripping leading model turns to avoid `HTTP 400 Bad Request`.
-* **Decoupled Key Cooldowns**: Payload format errors (`HTTP 400`) are logged as warnings and do **not** ban API keys; only actual authentication failures (`401`/`403`) trigger cooldown bans.
+### 2. 3-Tier Text AI Cascade (`ai_engine.py`, `ai_key_pool.py`)
+* **Tier 1 — Google Gemini**: Up to 3 key slots (`nexus_ai_key`, `_2`, `_3`, default `gemini-3.5-flash-lite`) with round-robin selection (trying each key at most once per request), enforcing `response_mime_type: "application/json"` and `response_schema`, `max_output_tokens: 1024`, and `build_gemini_contents()` strict alternating `user` $\rightarrow$ `model` turns.
+* **Tier 2 — Groq Cloud**: Failover (`llama-3.3-70b-versatile`) with `build_openai_messages()` turn sanitization and JSON response mode.
+* **Tier 3 — OpenRouter**: Final failover (`openrouter/free`) with `build_openai_messages()`.
+* **Confidence Gate & Fail-Closed Sanitizer**: `parse_ai_structured_response()` enforces `should_reply == true` and `confidence >= 0.80`; `sanitize_ai_reply()` strips reasoning tags (`<think>`, `<reasoning>`) and blocks JSON metadata/truncated refusal leaks (`CANNOT_ANSWER`) without false-blocking normal English words like `"confidence"`.
+* **No Audio/Voice Pipeline**: All inbound voice download and Whisper/multimodal transcription logic was removed on `2026-12-02` to simplify execution and reduce I/O/API overhead.
 
-### 3. Rule Studio (Keyword Matching Engine)
-* Operators supported: `Exact`, `Contains`, `StartsWith`, `EndsWith`, `Regex`, and SQL-like wildcards (`%` and `_`).
-* Account isolation: Rules can target `ALL` accounts or be constrained to a single specific session.
-* Priority scoring: Exact match (100) > StartsWith (80) > EndsWith (60) > Contains (40).
-* In-memory rules cache: Rules are cached in RAM with a 3-second TTL to eliminate repeated disk reads during conversation bursts.
+### 3. Keyword Rule Engine & Catch-Up Studio (`rule_engine.py`, `ui/pages/`)
+* **Operators**: `=` (Exact), `Start with`, `End with`, `Like` (`%` and `_` SQL-style wildcards), and `Contains`, with deterministic priority scoring and per-account `account_target` isolation (`ALL` or specific session).
+* **Attachment Bulk Loading**: `get_all_rules()` bulk-loads `rule_attachments` in a single query (`3s` RAM TTL cache in `DurableQueueProcessor`).
+* **Catch-Up Studio**: Scans unread chats via `GET /api/unread-messages`, aggregates multi-message bursts cleanly, includes quoted context, and runs the same Rule/AI pipeline.
 
-### 4. Catch-Up Studio (Unread Queue Recovery)
-* Recovers unread messages that accumulated while offline or overnight.
-* **Multi-Message Thread Aggregation**: Gathers all unread customer messages in a thread and joins them chronologically (`"LED frame price? | aur delivery charges?"`), ensuring full context is preserved for both rules and AI generation.
-* Complete exclusion of archived chats to protect historical order records.
+### 4. Ignored WhatsApp Business Labels (`wa_web_engine/label_filter.js`)
+* Maintains O(1) in-memory sets (`ignoredLabelIds`, `ignoredLabelJids`) per active session.
+* Synced via `POST /api/ignored-labels` (`ignored_labels_enabled` / `ignored_label_names`, default `Issue`, case-insensitive) and kept current on live label-change events (`chat_labels`).
 
-### 5. Contact Saver & Sequential Order ID Numbering
-* Ingests customer chats under specific WhatsApp labels.
-* Numbers contacts sequentially starting from custom order baselines (e.g. `#2250`, `#2251`).
-* Updates the WhatsApp address book directly inside the WhatsApp Web DOM.
-
-### 6. Anti-Ban Safety Governor, Anti-Repetition & Human Takeover
-* **Send-Rate Governor**: Enforces minimum delay (0.5s default), randomized human-like jitter, and daily caps.
-* **Dual LID/@c.us Anti-Repetition**: Tracks recent replies across both `@lid` and phone `@c.us` identities. Drops identical responses if sent to the same customer within 15 minutes.
-* **Human VA Takeover**: When a human representative replies to a chat from their phone or web, bot automation for that customer is automatically paused for a configurable duration (default: 5 minutes).
+### 5. Rate Governor, Anti-Repetition, Human Takeover & 5-Min Filter
+* **Per-Account Daily Cap (`rate_governor.py`)**: Tracks `send_log` per `session_name`, records sends only **after** actual delivery, supports `send_daily_cap = 0` (`Unlimited`), and applies randomized human-like send delay + jitter.
+* **Dual Identity Anti-Repetition**: Matches recent outbound replies across both `@lid` and resolved `@c.us` phone numbers (`lid_phone_mappings`).
+* **Human VA Takeover (`webhook_server.py`)**: Outbound `fromMe` replies not matching the bot's own echo ledger (including manual VA voice notes/media) pause automation for that chat (`human_takeover_minutes`, default `5`).
+* **5-Minute Pre-Launch Cutoff**: `ENGINE_LAUNCH_CUTOFF_SEC` (`server.js`) and `_WEBHOOK_LAUNCH_CUTOFF_TS` (`webhook_server.py`) ignore historical backlog older than `boot - 300s` so delayed live messages after boot are not dropped.
 
 ---
 
-## 🛠️ Key Modules & Directory Structure
+## Repository Structure
 
 ```
 whatsapp_auto/
-├── main.py                     # App entry point, background threads, Qt app lifecycle & clean exit hooks
-├── main_window.py              # PyQt6 Main Window with navigation sidebar & unified control tabs
-├── database.py                 # SQLite schema, WAL mode initialization, connection PRAGMAs, CRUD queries
-├── queue_processor.py          # DurableQueueProcessor: parallel workers, rate limit checks, rules matching
-├── webhook_server.py           # FastAPI server receiving webhooks from Node.js engine (:8000)
-├── ai_engine.py                # 3-Tier AI Cascade (Gemini, OpenRouter, Groq), Groq Whisper, turn sanitizer
-├── ai_key_pool.py              # In-memory API key rotation pool with rate-limit cooldown tracking
-├── rule_engine.py              # Rule matching logic (Exact, Contains, StartsWith, EndsWith, Wildcards)
-├── rate_governor.py            # Token-bucket rate limiter, jitter injector, and daily send caps
-├── vault.py                    # OS Keychain / local credential encryption vault
-├── waha_client.py              # Python HTTP client communicating with wa_web_engine (:3001)
-├── waha_launcher.py            # Node.js process supervisor, Windows priority class & WMI process cleanup
+├── main.py                         # App entrypoint, WAL DB init, FastAPI (:8000), worker loop (4), startup thread
+├── main_window.py                  # PyQt6 MainWindow & coordinated shutdown sequence
+├── database.py                     # SQLite WAL schema, connection PRAGMAs, CRUD, A/B DB backup/restore helpers
+├── queue_processor.py              # DurableQueueProcessor: asyncio workers, pre-filter, rules, AI dispatch
+├── webhook_server.py               # FastAPI server (:8000) for /health and /webhook ingestion + human takeover
+├── ai_engine.py                    # 3-Tier Text AI Cascade (Gemini -> Groq -> OpenRouter), schema & sanitizer
+├── ai_key_pool.py                  # Key rotation & rate-limit cooldown cache backed by vault + SQLite fallback
+├── rule_engine.py                  # Keyword matching (=, Like, Start with, End with, Contains) & session match
+├── rate_governor.py                # Per-account daily send cap check & delay/jitter pacing
+├── vault.py                        # Windows Credential Manager / encrypted secret vault
+├── waha_client.py                  # Pooled async/sync HTTP client talking to wa_web_engine (:3000)
+├── waha_launcher.py                # Node.js subprocess supervisor, _lifecycle_lock, safe WMI orphan cleanup
 │
-├── wa_web_engine/              # Embedded Node.js WhatsApp Web Gateway (Port 3001)
-│   ├── server.js               # Express API, LocalAuth, Puppeteer Chromium controller, CDP optimizations
-│   ├── package.json            # Node dependencies (whatsapp-web.js, express, puppeteer, qrcode)
-│   └── sessions/               # Persistent browser profiles (IndexedDB & Local Storage credentials)
+├── wa_web_engine/                  # Embedded Node.js WhatsApp Web Gateway (:3000)
+│   ├── server.js                   # Express API, whatsapp-web.js clients, non-blocking launch & listeners
+│   ├── session_resilience.js       # LevelDB CRC repair, cold A/B backups, ResilientLocalAuth, Chrome args
+│   ├── label_filter.js             # Case-insensitive O(1) ignored WhatsApp label & @lid/JID matcher
+│   ├── package.json                # Dependencies (whatsapp-web.js ^1.34.7, express, cors, qrcode)
+│   └── package-lock.json
 │
-├── ui/                         # PyQt6 Desktop UI components
+├── ui/                             # PyQt6 Desktop UI
+│   ├── sidebar.py                  # Navigation & graceful shutdown trigger (win.close())
+│   ├── theme.py                    # Dark UI palette & stylesheets
+│   ├── rule_editor.py              # Rule authoring & media attachment picker
+│   ├── rule_table.py               # Rule list display & enable toggles
 │   ├── pages/
-│   │   ├── dashboard_page.py       # Live queue stats, throughput graph, system health
-│   │   ├── accounts_page.py        # WhatsApp multi-session manager & QR code modal
-│   │   ├── rule_studio_page.py     # Rule editor, attachment binder, account target selector
-│   │   ├── ai_page.py              # AI Master toggle, model configuration, live prompt sandbox
-│   │   ├── unread_catchup_page.py  # Catch-Up Studio unread queue scanner & bulk reply
-│   │   ├── contact_saver_page.py   # Label reader & sequential contact order numbering
-│   │   └── settings_page.py        # Cooldown, human takeover, rate governor, PostEx tracking
-│   ├── widgets/                    # Reusable custom Qt widgets (toggles, status pills, tables)
-│   ├── ai_settings_panel.py        # AI fallback settings & credential vault inputs
-│   └── theme.py                    # Cyberpunk dark theme stylesheets & palette definitions
+│   │   ├── dashboard_page.py       # Queue metrics, throughput, engine status
+│   │   ├── accounts_page.py        # Multi-account matrix, QR pairing, Open Web, Reload Tab
+│   │   ├── rule_studio_page.py     # Rule management & account targeting
+│   │   ├── ai_page.py              # AI Master/provider settings, slot checks, live sandbox
+│   │   ├── unread_catchup_page.py  # Catch-Up Studio unread scanner & dispatcher
+│   │   ├── contact_saver_page.py   # Label-based sequential contact saver & abort control
+│   │   └── settings_page.py        # Cooldown, human takeover, daily cap, ignored labels/numbers
+│   └── widgets/                    # Custom Qt widgets (toggle switches, prompt editor)
+│   # Note: ui/top_bar.py, ai_settings_panel.py, governor_panel.py, qr_modal.py are unreferenced legacy files.
 │
-├── tests/                      # Automated pytest test suite (31 tests)
+├── docs/
+│   └── PRE_OVERHAUL_AUDIT_CONTEXT.md   # Pre-overhaul baseline & rollback instructions (tag backup/pre-overhaul-2026-12-02)
+│
+├── tests/                          # 73 automated tests across 14 test modules
 │   ├── conftest.py
-│   ├── test_ai_settings_sync.py           # Verifies AI master/fallback switch synchronization
-│   ├── test_audit_optimizations.py        # Pre-filter checks, session targeting, temp/guideline tests
-│   ├── test_cannot_and_cooldown_fixes.py  # Anti-repetition, CANNOT filtering, LID/@c.us dual tracking
-│   ├── test_chat_hotpath_optimizations.py # SQLite memory PRAGMAs, rules in-memory caching
-│   ├── test_durable_queue.py              # Deduplication, persistence, and worker state machines
-│   ├── test_gemini_turn_sanitizer.py      # Gemini alternating turns & HTTP 400 key cooldown behavior
-│   ├── test_integration.py                # End-to-end webhook ingestion to rule response
-│   └── test_rule_engine.py                # Rule matching operators & account isolation
+│   ├── test_ai_json_leak_prevention.py
+│   ├── test_ai_settings_sync.py
+│   ├── test_audit_optimizations.py
+│   ├── test_audit_overhaul_phase1_to_5.py
+│   ├── test_cannot_and_cooldown_fixes.py
+│   ├── test_chat_hotpath_optimizations.py
+│   ├── test_context_and_color_fixes.py
+│   ├── test_durable_queue.py
+│   ├── test_gemini_turn_sanitizer.py
+│   ├── test_ignored_whatsapp_labels.py
+│   ├── test_integration.py
+│   ├── test_overhaul_cleanups.py
+│   ├── test_rule_engine.py
+│   └── test_session_resilience.py
 │
-├── requirements.txt            # Python dependencies (PyQt6, FastAPI, uvicorn, httpx, pytest, etc.)
-└── README.md                   # System documentation and audit context guide
+├── requirements.txt
+└── README.md
 ```
 
 ---
 
-## 🔒 Session Persistence & Security Notice
+## SQLite Database Schema (`nexus_automata.db`, WAL Mode)
 
-> [!IMPORTANT]
-> **Zero Risk of Session Invalidation or Auto-Logout:**
-> - WhatsApp authentication credentials, paired tokens, and multi-device states reside in:
->   `wa_web_engine/sessions/session-*/Default/Local Storage` and `Default/IndexedDB`.
-> - **These directories are never deleted, overwritten, or modified by any cleanup routine.**
-> - The startup cleanup routine only prunes disposable crash locks (`SingletonLock`, `SingletonCookie`, `Default/Sessions` tab restore, and `Crashpad/reports`) so Chromium launches cleanly after sudden power losses or system reboots.
+Every connection opens with `PRAGMA synchronous = NORMAL;` and `PRAGMA cache_size = -8000;`.
 
----
-
-## 🚀 Performance & Hardening Implementations
-
-The codebase has undergone deep profiling and optimization to eliminate PC lag, startup delays, and chat CPU spikes:
-
-1. **Meta Anti-Bot CPU Loop Bypass**:
-   Chromium launches with `--disable-blink-features=AutomationControlled` to suppress `navigator.webdriver`. This prevents Meta's internal anti-bot scripts from entering an infinite diagnostic spin-loop (which previously pegged CPU at 90–100%).
-2. **Foreground Priority & Bounded Concurrency**:
-   Node.js and headful Chromium instances run under standard detachment flags at normal priority to guarantee foreground typing/chatting responsiveness on 4-thread CPUs. Background durable queue processing is bounded to 2 concurrent workers to prevent CPU starvation.
-3. **Radeon R7 GPU Compositing Acceleration**:
-   Removed software rasterization flags (`--disable-gpu`, `--disable-accelerated-2d-canvas`, `--no-zygote`) so visible Chromium GUI windows offload window compositing, text rendering, and scrolling to the Radeon R7 GPU, eliminating CPU spikes during active chatting. Supports driver-safe fallback `WA_DISABLE_GPU_RASTER=1`.
-4. **12-Second Mechanical HDD Session Stagger**:
-   Auto-restoration of multiple WhatsApp sessions on 7200 RPM HDDs is sequentially staggered by 12 seconds in both `wa_web_engine/server.js` and `main.py`, eliminating disk head thrashing and frozen system startups.
-5. **Single Message Listener on Engine**:
-   Removed duplicate `client.on('message')` listener in `wa_web_engine/server.js`, keeping only `client.on('message_create')` (which captures 100% of inbound and outbound messages). This eliminated double-handling and halved the event loop load.
-6. **In-Memory Archived Chats & Zero-CDP Contact Caching**:
-   Replaced hot-path `await msg.getChat()` calls with an in-memory `archivedChats` Set. Contact push names are read directly from `msg.notifyName` or `msg._data`, completely eliminating blocking Chrome DevTools Protocol (`CDP`) evaluates on the hot message path.
-7. **Negative LID Caching & FIFO Eviction**:
-   LIDs that cannot be resolved to phone numbers are cached as `UNRESOLVED` in `lidToPhoneCache` (capped at 5,000 entries with FIFO eviction), preventing repeated Puppeteer evaluates on every turn of a conversation.
-8. **Mid-Shift Tab Reloading (Free RAM)**:
-   Added `POST /api/sessions/reload` and a desktop UI **"Reload Tab"** button to allow clearing WhatsApp Web's internal in-page JavaScript heap during 6–8 hour shifts without logging out or closing the browser.
-9. **Confidence-Gated Structured JSON AI Output**:
-   AI prompt engine requests structured JSON with a Pakistani e-commerce few-shot grounding block in Roman Urdu. Enforces a strict code-level gate requiring `confidence >= 0.80` and `should_reply: true`, guaranteeing silence on parcel tracking, bargaining, or out-of-scope inquiries.
-10. **Groq Cloud Tier 2 Failover & Turn Sanitizer**:
-    Groq Cloud (`llama-3.3-70b-versatile`) is elevated to Tier 2 failover (sub-second latency) with `build_openai_messages` turn sanitization (dropping leading assistant turns and merging consecutive user turns) and connection-pooled `httpx.AsyncClient`.
-11. **Base64 Audio Pruning from SQLite**:
-    Queue status transitions to `done`, `ignored`, or `failed` automatically strip heavy `mediaData` base64 audio strings from SQLite `inbound_queue`, preventing multi-megabyte database bloating on mechanical HDDs.
-12. **SQLite In-Memory PRAGMAs & Rules Caching**:
-    All database connections execute `PRAGMA synchronous = NORMAL;` and `PRAGMA cache_size = -8000;` (8MB memory cache). The queue processor caches rules in RAM with a 3-second TTL.
-13. **Clean Exit & Orphaned Process Elimination**:
-    `main.py` connects `app.aboutToQuit` to `WAHALauncher.stop_waha_engine(port=port)`. An improved WMI process filter terminates any orphaned Node/Chrome processes targeting `*wa_web_engine*` or `*sessions*session-*` on exit.
-
----
-
-## 🗄️ Database Schema & Key Settings
-
-All system data is stored in `nexus_automata.db` (SQLite WAL mode):
-
-| Table Name | Description | Key Columns |
+| Table Name | Purpose | Key Columns |
 | :--- | :--- | :--- |
-| `system_settings` | Key-value application configuration | `setting_key`, `setting_val` |
-| `whatsapp_accounts` | Connected sessions and phone states | `session_name`, `account_alias`, `phone_number`, `status`, `is_enabled` |
-| `auto_reply_rules` | Keyword rules and automated replies | `rule_name`, `keyword`, `operator`, `response_message`, `account_target`, `is_enabled` |
-| `message_queue` | Inbound durable processing queue | `message_id`, `chat_id`, `sender_phone`, `body`, `status`, `session_name` |
-| `ai_conversation_history` | Multi-turn conversation context | `chat_id`, `session_name`, `role`, `content`, `created_at` |
-| `excluded_numbers` | Ignored / Do Not Automate blacklist | `phone_number`, `session_name`, `reason` |
-| `postex_order_cache` | PostEx parcel tracking cache | `tracking_number`, `status`, `last_checked` |
+| `system_settings` | Application settings key-value store | `setting_key`, `setting_val` |
+| `whatsapp_accounts` | Paired sessions & status state | `session_name`, `account_alias`, `phone_number`, `status`, `is_enabled` |
+| `automated_rules` | Keyword rules & replies | `rule_name`, `matching_operator`, `keyword_payload`, `response_message`, `account_target`, `is_enabled` |
+| `rule_attachments` | Media files bound to rules | `rule_id`, `file_name`, `local_file_path`, `mime_type`, `media_caption` |
+| `inbound_queue` | Durable message ingestion queue | `message_id`, `chat_id`, `body`, `raw_payload`, `session_name`, `status` |
+| `message_dedup` | Inbound message ID deduplication | `message_id`, `first_seen_at` |
+| `send_log` | Per-account outbound send audit & daily cap | `chat_id`, `session_name`, `sent_at` |
+| `cooldown_ledger` | Per-chat reply cooldown timestamps | `chat_id`, `last_replied_at` |
+| `human_takeover_ledger` | Active Human VA pause expiry per chat | `chat_id`, `takeover_until` |
+| `excluded_numbers` | Account-scoped automation blacklist | `phone_number`, `raw_input`, `label`, `account_target` |
+| `lid_phone_mappings` | WhatsApp Multi-Device `@lid` $\leftrightarrow$ phone cache | `lid`, `phone_number`, `updated_at` |
+| `ai_conversation_history` | Per-chat / per-session multi-turn context | `chat_id`, `session_name`, `role`, `content`, `created_at` |
 
-### Critical Configuration Keys (`system_settings`)
-
-* `ai_master_enabled` / `ai_fallback_enabled`: Unified AI master toggle (`1` = ON, `0` = OFF).
-* `ai_operating_mode`: `hybrid` (Rules first, AI fallback) or `ai_only` (Rules bypassed).
-* `ai_context_enabled`: Injects multi-turn dialogue memory into AI prompts (`1` = ON).
-* `ai_context_max_pairs`: Number of conversation turn pairs retained (default: `3`).
-* `cooldown_seconds`: Cooldown duration to prevent duplicate replies to a customer (default: `60`).
-* `human_takeover_enabled`: Pauses automation when a human agent replies (default: `0` or `1`).
-* `waha_url`: WhatsApp Web Gateway URL (default: `http://localhost:3001`).
+### Key Gateway HTTP Endpoints (`wa_web_engine/server.js`, Port `3000`)
+* **Health & Lifecycle**: `GET /health`, `POST /api/shutdown`
+* **Sessions & Auth**: `GET /api/sessions`, `POST /api/sessions/enabled`, `POST /api/sessions/start`, `POST /api/sessions/repair`, `POST /api/sessions/reload`, `POST /api/sessions/logout`, `DELETE /api/sessions/:session`, `GET /api/qr`
+* **Messaging & Sync**: `POST /api/sendText`, `POST /api/sendFile`, `GET /api/unread-messages`
+* **Labels & Contacts**: `GET /api/ignored-labels`, `POST /api/ignored-labels`, `GET /api/labels`, `POST /api/labels/save-contacts`, `POST /api/labels/save-contacts/abort`
 
 ---
 
-## 🧪 Testing & Quality Assurance
-
-The test suite contains **37 comprehensive unit and integration tests** covering all pipelines:
+## Testing & Verification
 
 ```powershell
-# Run the entire automated test suite
-pytest -v
-```
+# Syntax checks (Node.js gateway)
+node --check wa_web_engine/session_resilience.js
+node --check wa_web_engine/server.js
+node --check wa_web_engine/label_filter.js
 
-### Test Breakdown
-* `test_ai_settings_sync.py`: Verifies logical `or` unification of master and fallback AI switches, and Windows foreground process flags.
-* `test_audit_overhaul_phase1_to_5.py`: Verifies `List` typing import, confidence-gated JSON parsing, OpenAI turn sanitizer, LID fallback extraction, SQLite secret cleanup, and in-memory key pool caching.
-* `test_audit_optimizations.py`: Verifies account-specific rule targeting, session normalization, pre-filter accuracy, and stale record pruning.
-* `test_cannot_and_cooldown_fixes.py`: Verifies `CANNOT` rejection token sanitization, anti-repetition cooldown, and dual LID/@c.us tracking.
-* `test_chat_hotpath_optimizations.py`: Verifies per-connection SQLite memory PRAGMAs and in-memory rule caching under rapid calls.
-* `test_durable_queue.py`: Verifies queue deduplication, status transitions (`pending` $\rightarrow$ `processing` $\rightarrow$ `done`), and failure handling.
-* `test_gemini_turn_sanitizer.py`: Verifies role alternation (`user` $\rightarrow$ `model` $\rightarrow$ `user`), consecutive turn merging, leading model turn stripping, and confirms `HTTP 400` does not ban API keys while `401` does.
-* `test_integration.py`: Verifies end-to-end webhook ingestion, queue storage, and rule engine dispatch.
-* `test_rule_engine.py`: Verifies all operators (`Exact`, `Contains`, `StartsWith`, `EndsWith`, wildcards) and account isolation.
+# Full Python unit & integration suite (73 tests)
+python -m pytest -v -p no:cacheprovider
+```
 
 ---
 
-## 💻 Quick Start & Deployment Guide
-
-### Prerequisites
-1. **Python**: 3.10, 3.11, or 3.12 (Python 3.14 compatible).
-2. **Node.js**: 18.x or 20.x LTS.
-3. **OS**: Windows 10 / Windows 11 (tested), Linux, or macOS.
-
-### Installation & Launch
+## Quick Start
 
 ```powershell
 # 1. Clone repository
 git clone https://github.com/Daniyal-Rashid-00/whatsapp-automation-multi-account.git
 cd whatsapp-automation-multi-account
 
-# 2. Set up Python virtual environment
+# 2. Python environment
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# 3. Launch application
+# 3. Node.js gateway dependencies
+cd wa_web_engine
+npm install
+cd ..
+
+# 4. Launch desktop application
 python main.py
 ```
 
-Upon launching:
-* The embedded Node.js WhatsApp engine (`wa_web_engine`) launches on port 3001.
-* The local FastAPI webhook server launches on port 8000.
-* The durable queue processor background thread starts with 4 parallel workers.
-* The PyQt6 desktop GUI opens.
-* Navigate to **WhatsApp Accounts** to pair your WhatsApp numbers via QR code.
+On startup:
+1. SQLite WAL database initializes (`nexus_automata.db`).
+2. FastAPI webhook gateway starts on `http://127.0.0.1:8000`.
+3. `DurableQueueProcessor` starts with `4` concurrent async workers.
+4. `wa_web_engine` (`server.js`) launches on `http://localhost:3000` and sequentially starts linked enabled sessions.
 
 ---
 
-## 🤖 Instructions for AI Agents Auditing This Codebase
+## Guide & Invariants for AI Auditors Reviewing This Repo
 
-When auditing, analyzing, or making modifications to this codebase:
-1. **Preserve Session Data**: Never delete, overwrite, or touch `wa_web_engine/sessions/*/Default/Local Storage` or `IndexedDB`.
-2. **Respect AI Turn Schema**: Always maintain strict `user` $\rightarrow$ `model` $\rightarrow$ `user` alternating turns when modifying `ai_engine.py`. Never construct arrays where two consecutive turns share the same role.
-3. **Keep Hot Paths Free of CDP Calls**: In `wa_web_engine/server.js`, never call `msg.getChat()` or `msg.getContact()` on the hot message path. Use in-memory Sets and cached properties.
-4. **Synchronize Dual AI Switches**: Always ensure `ai_master_enabled` and `ai_fallback_enabled` are read and written together when modifying AI toggle controls.
-5. **Verify All Tests**: Always run `pytest -v` to ensure all 31 unit tests pass before committing changes.
+When auditing this codebase from GitHub, check against these design invariants:
+
+1. **Preserve Browser Auth State**: Never modify or delete `wa_web_engine/sessions/session-*/Default/Local Storage` or `Default/IndexedDB` during normal startup cleanup. Only crash locks (`Singleton*`) and `Default/Sessions` tab-restore files may be cleaned pre-launch (`session_resilience.js`).
+2. **Non-Blocking Launch & I/O**:
+   * `wa_web_engine/server.js` must keep `/api/sessions/start` asynchronous (`sessionObj.launchPromise`) gated by `acquireLaunchSlot(90000)` so multi-account startup never stalls HTTP clients.
+   * Cold backup logic in `wa_web_engine/session_resilience.js` must remain async (`fs.promises`) and respect `shouldRunPreLaunchColdBackup` throttling so mechanical HDDs are not saturated on restart bursts.
+   * Python async loops (`webhook_server.py`, `queue_processor.py`, `rate_governor.py`, `ai_engine.py`) and Qt UI polls (`dashboard_page.py`, `accounts_page.py`, `sidebar.py`) must offload SQLite work off event/GUI loops.
+3. **Single Hot-Path Listener & Zero-CDP Rule**: `wa_web_engine/server.js` uses a single `message_create` listener (not duplicate `message` + `message_create`) and avoids unnecessary blocking `msg.getChat()` / `msg.getContact()` CDP calls on normal message ingestion; ignored labels use the in-memory `label_filter.js` Sets.
+4. **AI Turn Alternation & Safety Gate**: Keep `build_gemini_contents()` and `build_openai_messages()` strictly alternating (`user` $\rightarrow$ `model`/`assistant` $\rightarrow$ `user`), enforce structured JSON confidence gating (`>= 0.80`), and keep `ai_master_enabled` / `ai_fallback_enabled` synchronized.
+5. **Pre-Overhaul Baseline**: See [docs/PRE_OVERHAUL_AUDIT_CONTEXT.md](docs/PRE_OVERHAUL_AUDIT_CONTEXT.md) for the `2026-12-02` baseline snapshot (`backup/pre-overhaul-2026-12-02`).

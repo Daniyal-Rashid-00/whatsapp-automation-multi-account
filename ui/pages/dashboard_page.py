@@ -1,11 +1,12 @@
 from PyQt6.QtGui import QColor
 import json
+import threading
 from datetime import datetime
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QTableWidget,
     QTableWidgetItem, QHeaderView, QPushButton, QMessageBox
 )
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 import database as db
 
 
@@ -36,9 +37,13 @@ class MetricCard(QFrame):
 
 
 class DashboardPage(QWidget):
+    _metrics_loaded = pyqtSignal(dict)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._last_table_fingerprint = None
+        self._refresh_in_flight = False
+        self._metrics_loaded.connect(self._apply_metrics_snapshot)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -80,7 +85,7 @@ class DashboardPage(QWidget):
         self.card_sends = MetricCard("Today's Sends", "0 / 800", "Send-Rate Governor daily cap")
         cards_row.addWidget(self.card_sends)
 
-        self.card_accounts = MetricCard("Connected Accounts", "0 Connected", "Baileys WhatsApp Sessions")
+        self.card_accounts = MetricCard("Connected Accounts", "0 Connected", "WhatsApp Web Sessions")
         cards_row.addWidget(self.card_accounts)
 
         layout.addLayout(cards_row)
@@ -105,29 +110,70 @@ class DashboardPage(QWidget):
 
         self.refresh_metrics()
 
-    def refresh_metrics(self):
-        # Rules count
-        rules = db.get_all_rules()
-        active_count = sum(1 for r in rules if r.get("is_enabled", 1) == 1)
-        self.card_rules.set_value(f"{active_count} Active", f"{len(rules)} Total Configured")
+    def _fetch_metrics_snapshot(self) -> dict:
+        conn = db.get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) as total, SUM(CASE WHEN is_enabled = 1 THEN 1 ELSE 0 END) as active FROM automated_rules;")
+        r_row = cursor.fetchone()
+        total_rules = int(r_row['total'] or 0) if r_row else 0
+        active_rules = int(r_row['active'] or 0) if r_row else 0
 
-        # Queue metrics
+        cursor.execute("SELECT message_id, chat_id, body, raw_payload, session_name, status, received_at FROM inbound_queue ORDER BY received_at DESC LIMIT 25;")
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+
         q = db.get_queue_metrics()
-        pending = q.get("pending", 0)
-        done = q.get("done", 0)
-        ignored = q.get("ignored", 0)
-        self.card_queue.set_value(f"{pending} Pending", f"{done} Replied • {ignored} Ignored")
-
-        # Sends metrics
         today_sends = db.get_today_send_count()
         try:
             daily_cap = int(db.get_setting("send_daily_cap", "800"))
         except ValueError:
             daily_cap = 800
-        self.card_sends.set_value(f"{today_sends} / {daily_cap}", "Messages sent today")
-
-        # Dynamic Multi-Account Connected Accounts metric
         accounts = db.get_all_accounts()
+        return {
+            "active_rules": active_rules,
+            "total_rules": total_rules,
+            "queue": q,
+            "today_sends": today_sends,
+            "daily_cap": daily_cap,
+            "accounts": accounts,
+            "rows": rows,
+        }
+
+    def refresh_metrics(self):
+        if self._refresh_in_flight:
+            return
+        self._refresh_in_flight = True
+
+        def worker():
+            try:
+                snapshot = self._fetch_metrics_snapshot()
+                self._metrics_loaded.emit(snapshot)
+            except Exception:
+                self._metrics_loaded.emit({})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_metrics_snapshot(self, snapshot: dict):
+        self._refresh_in_flight = False
+        if not snapshot:
+            return
+
+        active_count = snapshot["active_rules"]
+        total_rules = snapshot["total_rules"]
+        self.card_rules.set_value(f"{active_count} Active", f"{total_rules} Total Configured")
+
+        q = snapshot["queue"]
+        pending = q.get("pending", 0)
+        done = q.get("done", 0)
+        ignored = q.get("ignored", 0)
+        self.card_queue.set_value(f"{pending} Pending", f"{done} Replied • {ignored} Ignored")
+
+        today_sends = snapshot["today_sends"]
+        daily_cap = snapshot["daily_cap"]
+        cap_label = "Unlimited" if daily_cap <= 0 else str(daily_cap)
+        self.card_sends.set_value(f"{today_sends} / {cap_label}", "Messages sent today")
+
+        accounts = snapshot["accounts"]
         account_map = {a["session_name"]: f"{a['account_alias']} ({a.get('phone_number') or 'Unlinked'})" for a in accounts}
 
         working_accounts = [a for a in accounts if a.get("status", "").upper() in ("WORKING", "CONNECTED")]
@@ -142,13 +188,7 @@ class DashboardPage(QWidget):
         else:
             self.card_accounts.set_value("0 Connected", "⭕ All accounts offline")
 
-        # Refresh recent activity table from DB
-        conn = db.get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT message_id, chat_id, body, raw_payload, session_name, status, received_at FROM inbound_queue ORDER BY received_at DESC LIMIT 25;")
-        rows = cursor.fetchall()
-        conn.close()
-
+        rows = snapshot["rows"]
         current_fingerprint = tuple((r['message_id'], r['status']) for r in rows)
         if current_fingerprint == self._last_table_fingerprint and self.table.rowCount() == len(rows):
             return

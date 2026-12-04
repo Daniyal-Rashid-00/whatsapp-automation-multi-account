@@ -112,11 +112,12 @@ class SettingsPage(QWidget):
 
         v3 = QVBoxLayout()
         v3.setSpacing(4)
-        lbl3 = QLabel("DAILY SEND CAP (MESSAGES):")
+        lbl3 = QLabel("DAILY SEND CAP PER ACCOUNT (0 = UNLIMITED):")
         lbl3.setStyleSheet("font-weight: 600; font-size: 11px; color: #8B949E;")
         v3.addWidget(lbl3)
         self.spn_daily_cap = QSpinBox()
-        self.spn_daily_cap.setRange(1, 10000)
+        self.spn_daily_cap.setRange(0, 100000)
+        self.spn_daily_cap.setSpecialValueText("0 (Unlimited)")
         self.spn_daily_cap.setValue(800)
         v3.addWidget(self.spn_daily_cap)
         row_gov.addLayout(v3)
@@ -223,7 +224,7 @@ class SettingsPage(QWidget):
         lbl_auto = QLabel("Auto-Start WhatsApp Engine on Launch")
         lbl_auto.setStyleSheet("font-weight: 700; font-size: 13px; color: #F0F6FC;")
         v_auto.addWidget(lbl_auto)
-        lbl_auto_sub = QLabel("Automatically launch the Baileys WhatsApp engine when CyberSolu Auto starts.")
+        lbl_auto_sub = QLabel("Automatically launch the WhatsApp Web Engine when CyberSolu Auto starts.")
         lbl_auto_sub.setStyleSheet("font-size: 11px; color: #8B949E;")
         v_auto.addWidget(lbl_auto_sub)
         row_auto.addLayout(v_auto)
@@ -317,7 +318,7 @@ class SettingsPage(QWidget):
         v_li_title.addWidget(lbl_li_t)
 
         lbl_li_sub = QLabel(
-            "Automatically ignore inbound texts, voice notes, and Catch-Up scans from customers tagged with these WhatsApp Business Labels "
+            "Automatically ignore inbound texts and Catch-Up scans from customers tagged with these WhatsApp Business Labels "
             "across all connected accounts (case-insensitive: ISSUE, Issue, issue)."
         )
         lbl_li_sub.setStyleSheet("font-size: 11px; color: #8B949E;")

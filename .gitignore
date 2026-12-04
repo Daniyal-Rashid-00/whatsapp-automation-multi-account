@@ -16,6 +16,7 @@ wa_engine/sessions_backup/
 wa_web_engine/sessions/
 wa_web_engine/sessions_backup/
 wa_web_engine/sessions_quarantine/
+wa_web_engine/_ntfs_orphan_*/
 sessions_quarantine/
 wa_web_engine/.wwebjs_cache/
 wa_web_engine/.wwebjs_auth/

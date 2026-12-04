@@ -46,46 +46,48 @@ def test_node_leveldb_crc_validation_and_torn_tail_repair(tmp_path):
           return Buffer.concat([hdr, payloadBuf]);
         }}
 
-        const root = {json.dumps(str(tmp_path))};
-        const profileDir = path.join(root, 'sessions', 'session-t1');
-        const backupDir = path.join(root, 'sessions_backup');
-        const qDir = path.join(root, 'sessions_quarantine');
-        const idbDir = path.join(profileDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
-        const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
-        fs.mkdirSync(idbDir, {{ recursive: true }});
-        fs.mkdirSync(lsDir, {{ recursive: true }});
+        (async () => {{
+          const root = {json.dumps(str(tmp_path))};
+          const profileDir = path.join(root, 'sessions', 'session-t1');
+          const backupDir = path.join(root, 'sessions_backup');
+          const qDir = path.join(root, 'sessions_quarantine');
+          const idbDir = path.join(profileDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
+          const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
+          fs.mkdirSync(idbDir, {{ recursive: true }});
+          fs.mkdirSync(lsDir, {{ recursive: true }});
 
-        // Write valid MANIFEST and logs
-        const manifestRec = makeLogRecord(1, Buffer.from('leveldb-manifest-entry-1'));
-        fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
-        fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), manifestRec);
-        fs.writeFileSync(path.join(lsDir, 'CURRENT'), 'MANIFEST-000001\\n');
-        fs.writeFileSync(path.join(lsDir, 'MANIFEST-000001'), manifestRec);
+          // Write valid MANIFEST and logs
+          const manifestRec = makeLogRecord(1, Buffer.from('leveldb-manifest-entry-1'));
+          fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), manifestRec);
+          fs.writeFileSync(path.join(lsDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(lsDir, 'MANIFEST-000001'), manifestRec);
 
-        const rec1 = makeLogRecord(1, Buffer.from('noise-keypair-valid-record'));
-        const rec2 = makeLogRecord(1, Buffer.from('signal-prekey-valid-record'));
-        const validLog = Buffer.concat([rec1, rec2]);
-        const logPath = path.join(idbDir, '000005.log');
-        fs.writeFileSync(logPath, validLog);
+          const rec1 = makeLogRecord(1, Buffer.from('noise-keypair-valid-record'));
+          const rec2 = makeLogRecord(1, Buffer.from('signal-prekey-valid-record'));
+          const validLog = Buffer.concat([rec1, rec2]);
+          const logPath = path.join(idbDir, '000005.log');
+          fs.writeFileSync(logPath, validLog);
 
-        const cleanCheck = mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
+          const cleanCheck = await mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
 
-        // Append torn incomplete power-outage tail bytes
-        const tornTail = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x99, 0x00, 0x01, 0xaa, 0xbb]);
-        fs.writeFileSync(logPath, Buffer.concat([validLog, tornTail]));
+          // Append torn incomplete power-outage tail bytes
+          const tornTail = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x99, 0x00, 0x01, 0xaa, 0xbb]);
+          fs.writeFileSync(logPath, Buffer.concat([validLog, tornTail]));
 
-        const repairCheck = mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
-        const afterSize = fs.statSync(logPath).size;
-        const postCheck = mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
+          const repairCheck = await mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
+          const afterSize = fs.statSync(logPath).size;
+          const postCheck = await mod.validateAndRepairSessionProfile(profileDir, backupDir, 't1', {{ quarantineBaseDir: qDir }});
 
-        console.log(JSON.stringify({{
-          cleanAction: cleanCheck.action,
-          repairAction: repairCheck.action,
-          validLen: validLog.length,
-          afterSize,
-          postAction: postCheck.action,
-          quarantined: fs.existsSync(qDir) && fs.readdirSync(qDir).length >= 1
-        }}));
+          console.log(JSON.stringify({{
+            cleanAction: cleanCheck.action,
+            repairAction: repairCheck.action,
+            validLen: validLog.length,
+            afterSize,
+            postAction: postCheck.action,
+            quarantined: fs.existsSync(qDir) && fs.readdirSync(qDir).length >= 1
+          }}));
+        }})();
         """
     )
     assert res["cleanAction"] == "healthy"
@@ -112,46 +114,48 @@ def test_node_ab_backup_and_wiped_idb_protection_and_recovery(tmp_path):
           return Buffer.concat([hdr, payloadBuf]);
         }}
 
-        const root = {json.dumps(str(tmp_path))};
-        const profileDir = path.join(root, 'sessions', 'session-gc');
-        const backupDir = path.join(root, 'sessions_backup');
-        const qDir = path.join(root, 'sessions_quarantine');
-        const idbDir = path.join(profileDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
-        const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
-        fs.mkdirSync(idbDir, {{ recursive: true }});
-        fs.mkdirSync(lsDir, {{ recursive: true }});
+        (async () => {{
+          const root = {json.dumps(str(tmp_path))};
+          const profileDir = path.join(root, 'sessions', 'session-gc');
+          const backupDir = path.join(root, 'sessions_backup');
+          const qDir = path.join(root, 'sessions_quarantine');
+          const idbDir = path.join(profileDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
+          const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
+          fs.mkdirSync(idbDir, {{ recursive: true }});
+          fs.mkdirSync(lsDir, {{ recursive: true }});
 
-        const manifestRec = makeLogRecord(1, Buffer.from('manifest-entry'));
-        fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
-        fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), manifestRec);
-        fs.writeFileSync(path.join(idbDir, '000010.ldb'), Buffer.alloc(3 * 1024 * 1024, 0x41));
-        fs.writeFileSync(path.join(idbDir, '000011.log'), makeLogRecord(1, Buffer.from('active-log')));
-        fs.writeFileSync(path.join(lsDir, 'CURRENT'), 'MANIFEST-000001\\n');
-        fs.writeFileSync(path.join(lsDir, 'MANIFEST-000001'), manifestRec);
+          const manifestRec = makeLogRecord(1, Buffer.from('manifest-entry'));
+          fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), manifestRec);
+          fs.writeFileSync(path.join(idbDir, '000010.ldb'), Buffer.alloc(3 * 1024 * 1024, 0x41));
+          fs.writeFileSync(path.join(idbDir, '000011.log'), makeLogRecord(1, Buffer.from('active-log')));
+          fs.writeFileSync(path.join(lsDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(lsDir, 'MANIFEST-000001'), manifestRec);
 
-        // Commit slot_a, then slot_b
-        const bk1 = mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
-        const bk2 = mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
+          // Commit slot_a, then slot_b
+          const bk1 = await mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
+          const bk2 = await mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
 
-        // Corrupt slot_b MANIFEST while pointer points to slot_b -> failover to slot_a
-        const slotBManifest = path.join(backupDir, 'session-gc', 'slot_b', 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb', 'MANIFEST-000001');
-        fs.writeFileSync(slotBManifest, Buffer.from('corrupt-bytes'));
+          // Corrupt slot_b MANIFEST while pointer points to slot_b -> failover to slot_a
+          const slotBManifest = path.join(backupDir, 'session-gc', 'slot_b', 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb', 'MANIFEST-000001');
+          fs.writeFileSync(slotBManifest, Buffer.from('corrupt-bytes'));
 
-        // Simulate Chrome wiping IndexedDB down to tiny empty DB (< 100 KB)
-        fs.unlinkSync(path.join(idbDir, '000010.ldb'));
-        fs.writeFileSync(path.join(idbDir, '000011.log'), makeLogRecord(1, Buffer.from('tiny')));
+          // Simulate Chrome wiping IndexedDB down to tiny empty DB (< 64 KB & <= 1 LDB)
+          fs.unlinkSync(path.join(idbDir, '000010.ldb'));
+          fs.writeFileSync(path.join(idbDir, '000011.log'), makeLogRecord(1, Buffer.from('tiny')));
 
-        const refusedOverwrite = mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
-        const recovered = mod.validateAndRepairSessionProfile(profileDir, backupDir, 'gc', {{ quarantineBaseDir: qDir }});
-        const ldbRestored = fs.existsSync(path.join(idbDir, '000010.ldb'));
+          const refusedOverwrite = await mod.commitColdSessionBackup(profileDir, backupDir, 'gc');
+          const recovered = await mod.validateAndRepairSessionProfile(profileDir, backupDir, 'gc', {{ quarantineBaseDir: qDir }});
+          const ldbRestored = fs.existsSync(path.join(idbDir, '000010.ldb'));
 
-        console.log(JSON.stringify({{
-          bk1Slot: bk1.slot,
-          bk2Slot: bk2.slot,
-          refusedReason: refusedOverwrite.reason,
-          recoveredAction: recovered.action,
-          ldbRestored
-        }}));
+          console.log(JSON.stringify({{
+            bk1Slot: bk1.slot,
+            bk2Slot: bk2.slot,
+            refusedReason: refusedOverwrite.reason,
+            recoveredAction: recovered.action,
+            ldbRestored
+          }}));
+        }})();
         """
     )
     assert res["bk1Slot"] == "slot_a"
@@ -213,11 +217,17 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
         const mod = require({json.dumps(str(RESILIENCE_JS))});
 
         (async () => {{
-          // 1. Verify Puppeteer flags and protocolTimeout
+          // 1. Verify natural Chrome Puppeteer flags and protocolTimeout
           const popts = mod.createPuppeteerClientOptions();
 
-          // 2. Verify storage.persist stub inside simulated denied browser navigator.storage
+          // 2. Verify storage.persist stub AND Dark Mode default when unset, preserving explicit light mode
           const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+          const origWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+          const storeFresh = new Map();
+          const makeLs = (store) => ({{
+            getItem: (k) => (store.has(k) ? store.get(k) : null),
+            setItem: (k, v) => {{ store.set(k, String(v)); }},
+          }});
           Object.defineProperty(globalThis, 'navigator', {{
             value: {{
               storage: {{
@@ -228,12 +238,31 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
             configurable: true,
             writable: true,
           }});
-          mod.getStoragePersistInitScript()();
+          Object.defineProperty(globalThis, 'window', {{
+            value: {{ localStorage: makeLs(storeFresh) }},
+            configurable: true,
+            writable: true,
+          }});
+          mod.getBrowserInitScript()();
+          const freshTheme = storeFresh.get('theme');
+          const freshSysTheme = storeFresh.get('system-theme-mode');
+
+          const storeLight = new Map([['theme', '"light"']]);
+          Object.defineProperty(globalThis, 'window', {{
+            value: {{ localStorage: makeLs(storeLight) }},
+            configurable: true,
+            writable: true,
+          }});
+          mod.getBrowserInitScript()();
+          const preservedTheme = storeLight.get('theme');
+
           const persistGranted = await globalThis.navigator.storage.persist();
           const persistedGranted = await globalThis.navigator.storage.persisted();
           if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+          if (origWinDesc) Object.defineProperty(globalThis, 'window', origWinDesc);
+          else delete globalThis.window;
 
-          // 3. Verify cache pruning preserves only 5 newest .html files
+          // 3. Verify async cache pruning preserves only 5 newest .html files
           const cacheDir = path.join({json.dumps(str(tmp_path))}, '.wwebjs_cache');
           fs.mkdirSync(cacheDir, {{ recursive: true }});
           for (let i = 0; i < 12; i++) {{
@@ -242,12 +271,16 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
             const t = (Date.now() / 1000) - (100 - i);
             fs.utimesSync(fp, t, t);
           }}
-          const removed = mod.pruneWwebjsCache(cacheDir, 5);
+          const removed = await mod.pruneWwebjsCache(cacheDir, 5);
           const remaining = fs.readdirSync(cacheDir).sort();
 
           console.log(JSON.stringify({{
             protocolTimeout: popts.protocolTimeout,
+            ignoreDefaultArgs: popts.ignoreDefaultArgs,
             args: popts.args,
+            freshTheme,
+            freshSysTheme,
+            preservedTheme,
             persistGranted,
             persistedGranted,
             removed,
@@ -257,11 +290,22 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
         }})();
         """
     )
-    assert res["protocolTimeout"] == 300000
-    assert "--js-flags=--max-old-space-size=1536" in res["args"]
-    assert "--disk-cache-size=314572800" in res["args"]
-    assert "--media-cache-size=157286400" in res["args"]
+    assert res["protocolTimeout"] == 420000
+    assert "--enable-automation" in res["ignoreDefaultArgs"]
+    assert "--disable-hang-monitor" in res["ignoreDefaultArgs"]
+    assert "--disable-background-networking" not in res["ignoreDefaultArgs"]
+    assert "--disable-sync" not in res["ignoreDefaultArgs"]
+    assert "--no-sandbox" not in res["args"]
+    assert "--js-flags=--max-old-space-size=1536" not in res["args"]
+    assert "--disk-cache-size=157286400" in res["args"]
+    assert "--media-cache-size=104857600" in res["args"]
+    assert "--no-restore-session-state" in res["args"]
+    assert "--disable-session-crashed-bubble" in res["args"]
     assert "--disable-features=MemorySaverMode" in res["args"]
+    assert "--hide-crash-restore-bubble" in res["args"]
+    assert res["freshTheme"] == '"dark"'
+    assert res["freshSysTheme"] == 'false'
+    assert res["preservedTheme"] == '"light"'
     assert res["persistGranted"] is True
     assert res["persistedGranted"] is True
     assert res["removed"] == 7
@@ -269,10 +313,69 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
     assert res["newestKept"] == "2.3000.1011.html"
 
     server_src = SERVER_JS.read_text(encoding="utf-8")
+    resilience_src = RESILIENCE_JS.read_text(encoding="utf-8")
     assert "userAgent: false" in server_src
-    assert "evalOnNewDoc: getStoragePersistInitScript()" in server_src
+    assert "evalOnNewDoc: getBrowserInitScript()" in server_src
+    assert "webVersionCache:" in server_src
+    assert "type: 'local'" in server_src
+    assert "shouldRunPreLaunchColdBackup" in server_src
     assert "new ResilientLocalAuth" in server_src
     assert "gracefulShutdownEngine" in server_src
+    assert "'Local State'" in resilience_src
+    assert "path.join('Default', 'Service Worker', 'Database')" in resilience_src
+
+
+def test_node_skip_redundant_prelaunch_backup_when_recent_healthy(tmp_path):
+    res = _run_node(
+        f"""
+        const fs = require('fs');
+        const path = require('path');
+        const mod = require({json.dumps(str(RESILIENCE_JS))});
+
+        function makeLogRecord(type, payloadBuf) {{
+          const headerAndType = Buffer.concat([Buffer.from([type]), payloadBuf]);
+          const masked = mod.maskCrc(mod.crc32c(headerAndType));
+          const hdr = Buffer.alloc(7);
+          hdr.writeUInt32LE(masked >>> 0, 0);
+          hdr.writeUInt16LE(payloadBuf.length, 4);
+          hdr[6] = type;
+          return Buffer.concat([hdr, payloadBuf]);
+        }}
+
+        (async () => {{
+          const root = {json.dumps(str(tmp_path))};
+          const profileDir = path.join(root, 'sessions', 'session-s1');
+          const backupDir = path.join(root, 'sessions_backup');
+          const idbDir = path.join(profileDir, 'Default', 'IndexedDB', 'https_web.whatsapp.com_0.indexeddb.leveldb');
+          const lsDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb');
+          fs.mkdirSync(idbDir, {{ recursive: true }});
+          fs.mkdirSync(lsDir, {{ recursive: true }});
+
+          const manifestRec = makeLogRecord(1, Buffer.from('manifest-entry'));
+          fs.writeFileSync(path.join(idbDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(idbDir, 'MANIFEST-000001'), manifestRec);
+          fs.writeFileSync(path.join(idbDir, '000010.ldb'), Buffer.alloc(128 * 1024, 0x41));
+          fs.writeFileSync(path.join(lsDir, 'CURRENT'), 'MANIFEST-000001\\n');
+          fs.writeFileSync(path.join(lsDir, 'MANIFEST-000001'), manifestRec);
+
+          const beforeNeed = await mod.shouldRunPreLaunchColdBackup(backupDir, 's1');
+          await mod.commitColdSessionBackup(profileDir, backupDir, 's1');
+          const recentNeed = await mod.shouldRunPreLaunchColdBackup(backupDir, 's1', 2 * 60 * 60 * 1000);
+
+          // Simulate stale backup > 3h old -> should run again
+          const ptrPath = path.join(backupDir, 'session-s1', 'active_slot.json');
+          const meta = JSON.parse(fs.readFileSync(ptrPath, 'utf8'));
+          meta.committedAt = Date.now() - (3 * 60 * 60 * 1000);
+          fs.writeFileSync(ptrPath, JSON.stringify(meta));
+          const staleNeed = await mod.shouldRunPreLaunchColdBackup(backupDir, 's1', 2 * 60 * 60 * 1000);
+
+          console.log(JSON.stringify({{ beforeNeed, recentNeed, staleNeed }}));
+        }})();
+        """
+    )
+    assert res["beforeNeed"] is True
+    assert res["recentNeed"] is False
+    assert res["staleNeed"] is True
 
 
 def test_python_database_ab_backup_restore_repair_and_delete(tmp_path, monkeypatch):
@@ -330,7 +433,9 @@ def test_waha_launcher_graceful_shutdown_waits_before_taskkill(monkeypatch):
          patch.object(WAHALauncher, "cleanup_orphaned_chrome_processes", mock_cleanup):
         assert WAHALauncher.stop_waha_engine(port=3001, shutdown_wait_sec=2.0) is True
 
-    mock_post.assert_called_once_with("http://localhost:3001/api/shutdown", timeout=2.0)
+    mock_post.assert_called_once()
+    assert mock_post.call_args.args[0] == "http://localhost:3001/api/shutdown"
+    assert mock_post.call_args.kwargs.get("timeout") == 2.0
     mock_run.assert_not_called()
     mock_cleanup.assert_not_called()
 
@@ -348,7 +453,7 @@ def test_waha_client_start_enabled_sessions_sync(tmp_path, monkeypatch):
 
     posted = []
 
-    def fake_post(url, json=None, headers=None):
+    def fake_post(url, json=None, headers=None, **kwargs):
         posted.append((url, json))
         resp = MagicMock()
         resp.status_code = 200

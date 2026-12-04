@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from database import get_setting, get_all_accounts
+from waha_client import WAHAClient
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,8 @@ class ContactSaverPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._is_running = False
+        self._active_client = None
+        self._active_session = None
         self._labels_cache = []
         self._init_ui()
         self._connect_signals()
@@ -285,9 +288,10 @@ class ContactSaverPage(QWidget):
 
         def worker():
             base_url = self._get_waha_url()
+            headers = WAHAClient()._get_headers()
             try:
                 with httpx.Client(timeout=10.0) as client:
-                    resp = client.get(f"{base_url}/api/labels?session={session_name}")
+                    resp = client.get(f"{base_url}/api/labels?session={session_name}", headers=headers)
                     if resp.status_code == 200:
                         labels = resp.json()
                         self.labels_loaded_signal.emit(labels)
@@ -361,8 +365,11 @@ class ContactSaverPage(QWidget):
         self.prog_bar.setValue(0)
         self.lbl_progress_status.setText(f"Processing '{list_display}'...")
 
+        self._active_session = session_name
+
         def worker():
             base_url = self._get_waha_url()
+            headers = WAHAClient()._get_headers()
             payload = {
                 "session": session_name,
                 "labelId": label_id,
@@ -371,8 +378,12 @@ class ContactSaverPage(QWidget):
             }
 
             try:
-                with httpx.Client(timeout=300.0) as client:
-                    resp = client.post(f"{base_url}/api/labels/save-contacts", json=payload)
+                client = httpx.Client(timeout=300.0)
+                self._active_client = client
+                try:
+                    resp = client.post(f"{base_url}/api/labels/save-contacts", json=payload, headers=headers)
+                    if not self._is_running:
+                        return
                     if resp.status_code == 200:
                         data = resp.json()
                         saved = data.get("savedCount", 0)
@@ -381,6 +392,8 @@ class ContactSaverPage(QWidget):
                         details = data.get("details", [])
 
                         for idx, item in enumerate(details, start=1):
+                            if not self._is_running:
+                                break
                             action = item.get("action")
                             phone = item.get("phone")
                             if action == "saved":
@@ -394,14 +407,37 @@ class ContactSaverPage(QWidget):
                     else:
                         err_msg = f"Server returned status {resp.status_code}: {resp.text}"
                         self.finished_signal.emit(False, err_msg)
+                finally:
+                    self._active_client = None
+                    client.close()
             except Exception as e:
-                self.finished_signal.emit(False, f"Exception during save: {e}")
+                if self._is_running:
+                    self.finished_signal.emit(False, f"Exception during save: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _stop_saving(self):
         self._is_running = False
-        self._append_log("🛑 Save operation stopped by user.")
+        active_client = self._active_client
+        active_session = self._active_session
+
+        def abort_worker():
+            try:
+                base_url = self._get_waha_url()
+                headers = WAHAClient()._get_headers()
+                if active_session:
+                    with httpx.Client(timeout=5.0) as c:
+                        c.post(f"{base_url}/api/labels/save-contacts/abort", json={"session": active_session}, headers=headers)
+            except Exception:
+                pass
+            if active_client is not None:
+                try:
+                    active_client.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=abort_worker, daemon=True).start()
+        self._append_log("🛑 Save operation aborted by user.")
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.cmb_accounts.setEnabled(True)

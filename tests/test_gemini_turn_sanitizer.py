@@ -1,6 +1,7 @@
 import asyncio
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
+import ai_engine
 from database import init_db, clear_db
 from ai_engine import build_gemini_contents, generate_ai_response, key_pool
 
@@ -8,7 +9,11 @@ from ai_engine import build_gemini_contents, generate_ai_response, key_pool
 def setup_test_db():
     init_db()
     clear_db()
+    ai_engine._HTTPX_CLIENT = None
+    ai_engine._HTTPX_CLIENT_LOOP = None
     yield
+    ai_engine._HTTPX_CLIENT = None
+    ai_engine._HTTPX_CLIENT_LOOP = None
     clear_db()
 
 def test_build_gemini_contents_empty_history():

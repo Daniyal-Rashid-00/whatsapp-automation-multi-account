@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const http = require('http');
 const { Client, MessageMedia } = require('whatsapp-web.js');
@@ -13,7 +14,8 @@ const {
 const {
   ResilientLocalAuth,
   createPuppeteerClientOptions,
-  getStoragePersistInitScript,
+  getBrowserInitScript,
+  shouldRunPreLaunchColdBackup,
   validateAndRepairSessionProfile,
   commitColdSessionBackup,
   restoreFromColdBackup,
@@ -23,15 +25,30 @@ const {
 
 const PORT = process.env.PORT || 3000;
 const WEBHOOK_URL = process.env.WEBHOOK_URL || 'http://127.0.0.1:8000/webhook';
+const WAHA_API_KEY = (process.env.WAHA_API_KEY || '').trim();
+const ENGINE_BOOT_TIMESTAMP_SEC = Math.floor(Date.now() / 1000);
+// Ignore historical phone-sync messages older than 5 minutes before engine launch;
+// never drop live/delayed messages received after startup.
+const ENGINE_LAUNCH_CUTOFF_SEC = ENGINE_BOOT_TIMESTAMP_SEC - 300;
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Bulletproof crash protection
+if (WAHA_API_KEY) {
+  app.use('/api', (req, res, next) => {
+    const provided = req.header('x-api-key') || '';
+    if (provided !== WAHA_API_KEY) {
+      return res.status(401).json({ error: 'Unauthorized gateway request' });
+    }
+    return next();
+  });
+}
+
+// Track browser crash handlers without silently hiding fatal programming errors
 process.on('uncaughtException', (err) => {
-  console.warn('⚠️ [CyberSolu Web Engine] Uncaught exception safely handled:', err?.message || err);
+  console.error('⚠️ [CyberSolu Web Engine] Uncaught exception safely handled:', err?.stack || err?.message || err);
 });
 
 process.on('unhandledRejection', (reason) => {
@@ -49,13 +66,15 @@ const WWEB_CACHE_DIR = path.join(__dirname, '.wwebjs_cache');
 
 let isShuttingDown = false;
 let enabledSessionsFilter = null; // null until Python syncs allowed enabled session names
+let hostOrchestratingStart = false;
 let launchQueueTail = Promise.resolve();
 
 /**
- * Serializes heavy Chromium launches 1-by-1 (max 20s wait per slot) so multiple accounts
- * never contend concurrently on the 7200 RPM HDD during IndexedDB/LevelDB startup.
+ * Serializes Chromium launches sequentially across accounts so multiple accounts
+ * never contend on 7200 RPM HDD disk I/O during boot; released immediately once
+ * the active session hits ready/qr/error (90s max safety timeout).
  */
-function acquireLaunchSlot(maxHoldMs = 20000) {
+function acquireLaunchSlot(maxHoldMs = 90000) {
   const prev = launchQueueTail;
   let releaseFn = null;
   let released = false;
@@ -264,18 +283,26 @@ function extractQuotedInfo(msgData, myWid) {
   return { quotedBody, quotedFromMe };
 }
 
-async function sendWebhookPayload(eventData) {
+function sendWebhookPayload(eventData, retriesLeft = 1) {
   try {
     const data = JSON.stringify(eventData);
     const url = new URL(WEBHOOK_URL);
     const req = http.request(url, {
       method: 'POST',
+      timeout: 5000,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(data)
       }
     });
-    req.on('error', () => {});
+    req.on('timeout', () => {
+      req.destroy();
+    });
+    req.on('error', () => {
+      if (retriesLeft > 0 && !isShuttingDown) {
+        setTimeout(() => sendWebhookPayload(eventData, retriesLeft - 1), 1200);
+      }
+    });
     req.write(data);
     req.end();
   } catch (e) {}
@@ -415,8 +442,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           sessionObj.client = null;
         }
       }
-      try { fs.rmSync(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
-      try { fs.rmSync(sessionBackupFolder, { recursive: true, force: true }); } catch (e) {}
+      try { await fsp.rm(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
+      try { await fsp.rm(sessionBackupFolder, { recursive: true, force: true }); } catch (e) {}
       sessionsMap.delete(sessionName);
       sessionObj = null;
     }
@@ -459,7 +486,11 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       payload: { status: 'STARTING', session: sessionName }
     });
 
-    const releaseSlot = await acquireLaunchSlot(20000);
+    sessionObj.authenticatedClient = null;
+    sessionObj.readyClient = null;
+
+    sessionObj.launchPromise = (async () => {
+    const releaseSlot = await acquireLaunchSlot(90000);
     let slotReleased = false;
     const safeReleaseSlot = () => {
       if (slotReleased) return;
@@ -467,31 +498,37 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       try { releaseSlot(); } catch (_) {}
     };
 
-    if (isShuttingDown) {
+    if (isShuttingDown || sessionsMap.get(sessionName) !== sessionObj || sessionObj.status !== 'STARTING') {
       safeReleaseSlot();
-      sessionObj.status = 'STOPPED';
-      return sessionObj;
+      if (sessionObj.status === 'STARTING') {
+        sessionObj.status = 'STOPPED';
+      }
+      return;
     }
 
-    console.log(`🚀 [${sessionName}] Preparing & launching WhatsApp Web client in visible Chromium...`);
+    console.log(`🚀 [${sessionName}] Preparing & launching WhatsApp Web client in natural Chromium...`);
 
     const profileDir = path.join(sessionsDir, `session-${sessionName}`);
-    cleanStaleProfileLocks(profileDir);
-    pruneWwebjsCache(WWEB_CACHE_DIR, 5);
+    await cleanStaleProfileLocks(profileDir);
 
-    // Pre-launch LevelDB CRC32C check, torn-tail truncation repair, and A/B cold backup/restore
+    // Async non-blocking LevelDB CRC32C check, torn-tail repair, and cold A/B backup (skip redundant copies on clean restarts)
     if (!forceNew) {
-      const checkRes = validateAndRepairSessionProfile(profileDir, SESSIONS_BACKUP_DIR, sessionName, {
+      const checkRes = await validateAndRepairSessionProfile(profileDir, SESSIONS_BACKUP_DIR, sessionName, {
         quarantineBaseDir: SESSIONS_QUARANTINE_DIR,
       });
       if (checkRes.action === 'healthy') {
         const now = Date.now();
-        if (!sessionObj.lastColdBackupAt || (now - sessionObj.lastColdBackupAt) >= 15 * 60 * 1000) {
-          const bkRes = commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sessionName);
+        const needPreBackup =
+          (!sessionObj.lastColdBackupAt || (now - sessionObj.lastColdBackupAt) >= 15 * 60 * 1000) &&
+          (await shouldRunPreLaunchColdBackup(SESSIONS_BACKUP_DIR, sessionName));
+        if (needPreBackup) {
+          const bkRes = await commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sessionName);
           if (bkRes.ok) {
             sessionObj.lastColdBackupAt = now;
             console.log(`💾 [${sessionName}] Verified cold A/B backup committed (${bkRes.slot}, ${Math.round(bkRes.indexedDbBytes / 1024)} KB IDB).`);
           }
+        } else {
+          console.log(`⚡ [${sessionName}] Verified healthy profile; skipped redundant pre-launch backup copy.`);
         }
       } else if (checkRes.action !== 'new_profile') {
         console.warn(`🛠️ [${sessionName}] Pre-launch profile recovery [${checkRes.action}]:`, JSON.stringify(checkRes.repairedLogs || checkRes.detail || {}));
@@ -512,8 +549,8 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       authStrategy,
       takeoverOnConflict: false,
       takeoverTimeoutMs: 0,
-      userAgent: false, // Prevents whatsapp-web.js from overriding with ancient macOS Chrome/101 UA
-      evalOnNewDoc: getStoragePersistInitScript(),
+      userAgent: false, // Keep browser's authentic desktop Chrome UA instead of stale hardcoded overrides
+      evalOnNewDoc: getBrowserInitScript(),
       webVersionCache: {
         type: 'local',
         path: WWEB_CACHE_DIR,
@@ -523,7 +560,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
 
     sessionObj.client = client;
 
-    // Helper: Closes any extra/duplicate restored tabs in Chromium so only 1 single tab remains
+    // Helper: Closes extra tabs so only primary tab remains
     const enforceSingleTab = async () => {
       if (client.pupBrowser) {
         try {
@@ -540,10 +577,29 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       }
     };
 
+    const applyDefaultDarkColorScheme = async () => {
+      try {
+        if (!client.pupPage) return;
+        const isExplicitLight = await client.pupPage.evaluate(() => {
+          try {
+            return window.localStorage && window.localStorage.getItem('theme') === '"light"';
+          } catch (_) {
+            return false;
+          }
+        }).catch(() => false);
+        if (!isExplicitLight) {
+          await client.pupPage.emulateMediaFeatures([
+            { name: 'prefers-color-scheme', value: 'dark' }
+          ]).catch(() => {});
+        }
+      } catch (_) {}
+    };
+
     client.on('qr', async (qr) => {
       if (sessionObj.client !== client) return;
       safeReleaseSlot();
       enforceSingleTab();
+      applyDefaultDarkColorScheme();
       try {
         const qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 8 });
         sessionObj.qr = qrDataUrl;
@@ -561,9 +617,14 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
 
     client.on('authenticated', () => {
       if (sessionObj.client !== client) return;
+      if (sessionObj.authenticatedClient === client) return;
+      sessionObj.authenticatedClient = client;
       enforceSingleTab();
+      applyDefaultDarkColorScheme();
       console.log(`🔐 [${sessionName}] WhatsApp Authenticated successfully!`);
-      sessionObj.status = 'STARTING';
+      if (sessionObj.status !== 'WORKING') {
+        sessionObj.status = 'STARTING';
+      }
       sessionObj.qr = null;
     });
 
@@ -584,7 +645,13 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
     client.on('ready', async () => {
       if (sessionObj.client !== client) return;
       safeReleaseSlot();
+      if (sessionObj.readyClient === client) {
+        sessionObj.status = 'WORKING';
+        return;
+      }
+      sessionObj.readyClient = client;
       await enforceSingleTab();
+      await applyDefaultDarkColorScheme();
       const widUser = (client.info && client.info.wid && client.info.wid.user) ? client.info.wid.user : '';
       sessionObj.status = 'WORKING';
       sessionObj.phone = widUser;
@@ -669,13 +736,13 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       if (reason === 'LOGOUT') {
         if (!isExplicitLogout && !sessionObj.recoveryAttempted) {
           sessionObj.recoveryAttempted = true;
-          console.warn(`🛡️ [${sessionName}] Spurious LOGOUT detected — attempting 1-shot cold A/B backup recovery...`);
+          console.warn(`🛡️ [${sessionName}] Unexpected LOGOUT detected — attempting 1-shot cold A/B backup recovery...`);
           sessionObj.reconnectTimer = setTimeout(async () => {
             sessionObj.reconnectTimer = null;
             if (isShuttingDown || sessionObj.status !== 'STOPPED') return;
             try { await client.destroy(); } catch (_) {}
             await new Promise((r) => setTimeout(r, 600));
-            const rest = restoreFromColdBackup(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, SESSIONS_QUARANTINE_DIR);
+            const rest = await restoreFromColdBackup(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, SESSIONS_QUARANTINE_DIR);
             if (rest.restored) {
               console.log(`🔄 [${sessionName}] Cold A/B backup restored cleanly, relaunching session...`);
               startWWebSession(sessionName, false).catch(() => {});
@@ -691,6 +758,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           return;
         }
 
+        sessionObj.error = 'Session unlinked / QR scan required — profile preserved';
         sendWebhookPayload({
           event: 'session.status',
           session: sessionName,
@@ -705,61 +773,57 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
         payload: { status: 'STOPPED', session: sessionName, reason }
       });
 
-      const backoffScheduleMs = [10000, 20000, 40000, 80000, 80000];
+      // Bounded exponential backoff that keeps retrying during extended Wi-Fi / power outages
+      const backoffScheduleMs = [10000, 20000, 40000, 60000, 120000];
       const attempt = (sessionObj.reconnectAttempts || 0) + 1;
       sessionObj.reconnectAttempts = attempt;
+      const delayMs = backoffScheduleMs[Math.min(attempt - 1, backoffScheduleMs.length - 1)];
 
-      if (attempt <= backoffScheduleMs.length) {
-        const delayMs = backoffScheduleMs[attempt - 1];
-        console.log(`🔄 [${sessionName}] Reconnect attempt ${attempt}/${backoffScheduleMs.length} in ${Math.round(delayMs / 1000)}s...`);
-        sessionObj.reconnectTimer = setTimeout(() => {
-          sessionObj.reconnectTimer = null;
-          if (!isShuttingDown && sessionObj.status === 'STOPPED') {
-            startWWebSession(sessionName, false).catch(() => {});
-          }
-        }, delayMs);
-      } else {
-        console.error(`⛔ [${sessionName}] Max reconnect attempts (${backoffScheduleMs.length}) reached; stopping auto-reload loop.`);
-        sessionObj.error = `Disconnected (${reason}) — paused after ${backoffScheduleMs.length} retries`;
-      }
+      console.log(`🔄 [${sessionName}] Reconnect attempt ${attempt} in ${Math.round(delayMs / 1000)}s...`);
+      sessionObj.reconnectTimer = setTimeout(() => {
+        sessionObj.reconnectTimer = null;
+        if (!isShuttingDown && sessionObj.status === 'STOPPED') {
+          startWWebSession(sessionName, false).catch(() => {});
+        }
+      }, delayMs);
     });
 
-    // Message Deduplication cache to prevent duplicate webhooks
+    // Sliding-window message deduplication cache (trims oldest entries instead of full wipe)
     if (sessionObj.dedupeInterval) {
       clearInterval(sessionObj.dedupeInterval);
       sessionObj.dedupeInterval = null;
     }
     const processedMsgIds = new Set();
     sessionObj.dedupeInterval = setInterval(() => {
-      if (processedMsgIds.size > 2000) {
-        processedMsgIds.clear();
+      if (processedMsgIds.size > 2500) {
+        const toRemove = processedMsgIds.size - 1500;
+        let removed = 0;
+        for (const id of processedMsgIds) {
+          processedMsgIds.delete(id);
+          if (++removed >= toRemove) break;
+        }
       }
     }, 60000);
 
-    // Unified Message Handler: Captures 100% of messages (saved contacts, active chats, background sync, incoming & outgoing)
+    // Unified Message Handler: Text automation + outgoing Human VA detection (voice processing removed)
     const handleAnyMessage = async (msg) => {
       try {
         if (!msg) return;
 
-        // Ensure msg.id._serialized exists for whatsapp-web.js internal evaluate calls (downloadMedia)
-        if (msg.id) {
-          if (!msg.id._serialized) {
-            msg.id._serialized = msg.id.$1 || (msg.id.remote ? `${msg.id.fromMe ? 'true' : 'false'}_${msg.id.remote}_${msg.id.id}` : msg.id.id);
-          }
+        if (msg.id && !msg.id._serialized) {
+          msg.id._serialized = msg.id.$1 || (msg.id.remote ? `${msg.id.fromMe ? 'true' : 'false'}_${msg.id.remote}_${msg.id.id}` : msg.id.id);
         }
         const messageId = (msg.id && msg.id._serialized) ? msg.id._serialized : ((msg.id && (msg.id.$1 || msg.id.id)) ? (msg.id.$1 || msg.id.id) : String(Date.now()));
-        
+
         const fromJid = msg.from || '';
         const toJid = msg.to || '';
         const isFromMe = Boolean(msg.fromMe);
         const body = msg.body || '';
-        const msgTypeInit = String(msg.type || '').toLowerCase();
-        const isVoiceInit = msgTypeInit === 'ptt' || msgTypeInit === 'audio' || msgTypeInit === 'voice';
-        const hasMediaInit = Boolean(msg.hasMedia) || isVoiceInit;
+        const msgType = String(msg.type || '').toLowerCase();
+        const hasMedia = Boolean(msg.hasMedia) || msgType === 'ptt' || msgType === 'audio' || msgType === 'voice';
 
-        // Prevent duplicate processing - lock immediately in-memory (0ms)
         if (processedMsgIds.has(messageId)) return;
-        const isEmptyPlaceholder = !isFromMe && !body.trim() && !hasMediaInit && !isVoiceInit;
+        const isEmptyPlaceholder = !isFromMe && !body.trim() && !hasMedia;
         if (!isEmptyPlaceholder) {
           processedMsgIds.add(messageId);
         }
@@ -767,178 +831,36 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
         // Skip status broadcast and groups
         if (fromJid.endsWith('@g.us') || toJid.endsWith('@g.us') || fromJid.includes('@broadcast') || fromJid === 'status@broadcast') return;
 
-        // Skip archived chats completely using in-memory Set (0ms, 0 CPU, eliminates CDP evaluate)
+        // Skip archived chats completely using in-memory Set (0ms)
         if (sessionObj.archivedChats && (sessionObj.archivedChats.has(fromJid) || sessionObj.archivedChats.has(toJid))) {
           console.log(`🗂️ [${sessionName}] Skipping message from archived chat: ${fromJid || toJid}`);
           return;
         }
 
-        // Fast O(1) RAM check: skip inbound messages & voice notes from ignored WhatsApp labels (e.g. 'Issue')
+        // Fast O(1) RAM check: skip inbound messages from ignored WhatsApp labels
         if (!isFromMe && isChatIgnoredByLabel(sessionObj, ignoredLabelsConfig, fromJid, null)) {
           console.log(`🏷️ [${sessionName}] Skipping message from ignored WhatsApp label chat: ${fromJid}`);
           return;
         }
 
-        const msgType = String(msg.type || '').toLowerCase();
-        const isVoice = msgType === 'ptt' || msgType === 'audio' || msgType === 'voice';
-        let hasMedia = Boolean(msg.hasMedia) || isVoice;
-        let audioBase64 = null;
-        let audioMime = null;
-
-        // If it's an inbound voice note / audio, download the media payload for Gemini AI
-        if (!isFromMe && isVoice) {
-          msg.hasMedia = true; // Overwrite false directPath on PTT messages
-          for (let attempt = 1; attempt <= 4; attempt++) {
-            try {
-              console.log(`🎙️ [${sessionName}] Downloading incoming voice note from ${fromJid} (attempt ${attempt}/4)...`);
-              let media = null;
-              try {
-                media = await msg.downloadMedia();
-              } catch (e) {}
-
-              // Direct page evaluate fallback if helper returned null/undefined
-              if ((!media || !media.data) && sessionObj.client && sessionObj.client.pupPage) {
-                try {
-                  const evalResult = await sessionObj.client.pupPage.evaluate(async (rawMsgId, targetChatId) => {
-                    const logs = [];
-                    try {
-                      const collections = window.require ? window.require('WAWebCollections') : null;
-                      if (!collections) return { error: 'WAWebCollections not available', logs };
-                      
-                      const cleanId = String(rawMsgId);
-                      const shortId = cleanId.split('_').pop(); // e.g. AC45FC18DBC9B7C6B066F2FCE5BD675A
-
-                      const getModelId = (x) => {
-                        if (!x || !x.id) return '';
-                        if (typeof x.id === 'string') return x.id;
-                        return x.id._serialized || x.id.$1 || x.id.id || String(x.id);
-                      };
-
-                      const isMatch = (x) => {
-                        if (!x) return false;
-                        const sid = getModelId(x);
-                        return sid === cleanId || sid.includes(shortId) || (x.id && (x.id.id === shortId || x.id.$1 === cleanId || x.id.$1 === shortId));
-                      };
-
-                      let m = null;
-                      // 1. Search in global Msg collection
-                      if (collections.Msg) {
-                        m = collections.Msg.get(cleanId) || collections.Msg.get(shortId);
-                        if (!m && collections.Msg.getModelsArray) {
-                          m = collections.Msg.getModelsArray().find(isMatch);
-                        }
-                      }
-
-                      // 2. Search in Chat msgs
-                      if (!m && collections.Chat && targetChatId) {
-                        const chat = collections.Chat.get(targetChatId) || (collections.Chat.getModelsArray && collections.Chat.getModelsArray().find(c => String(c.id).includes(targetChatId)));
-                        if (chat && chat.msgs) {
-                          const chatMsgs = chat.msgs.getModelsArray ? chat.msgs.getModelsArray() : (chat.msgs.models || []);
-                          m = chatMsgs.find(isMatch);
-                        }
-                      }
-
-                      if (!m) {
-                        return { error: `Msg model not found for ${cleanId} (shortId: ${shortId})`, logs };
-                      }
-
-                      logs.push(`Found msg model: type=${m.type}, hasMedia=${Boolean(m.mediaData)}`);
-
-                      // 3. Try to download media if needed
-                      if (m.downloadMedia && m.mediaData && m.mediaData.mediaStage !== 'RESOLVED') {
-                        try {
-                          await m.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1 });
-                          logs.push(`downloadMedia called, new stage=${m.mediaData?.mediaStage}`);
-                        } catch (e) {
-                          logs.push(`downloadMedia err: ${e.message}`);
-                        }
-                      }
-
-                      // 4. Try to fetch directly from renderableUrl / blob
-                      if (m.mediaData && m.mediaData.renderableUrl) {
-                        try {
-                          const resp = await fetch(m.mediaData.renderableUrl);
-                          const buffer = await resp.arrayBuffer();
-                          if (buffer && buffer.byteLength > 0 && window.WWebJS && window.WWebJS.arrayBufferToBase64Async) {
-                            const b64 = await window.WWebJS.arrayBufferToBase64Async(buffer);
-                            return { data: b64, mimetype: m.mimetype || m.mediaData.mimetype || 'audio/ogg', logs };
-                          }
-                        } catch (e) {
-                          logs.push(`renderableUrl fetch err: ${e.message}`);
-                        }
-                      }
-
-                      // 5. Fallback to downloadManager.downloadAndMaybeDecrypt
-                      const dm = window.require ? window.require('WAWebDownloadManager') : null;
-                      if (dm && dm.downloadManager) {
-                        const mediaData = m.mediaData || {};
-                        const decryptedMedia = await dm.downloadManager.downloadAndMaybeDecrypt({
-                          directPath: m.directPath || mediaData.directPath,
-                          encFilehash: m.encFilehash || mediaData.encFilehash,
-                          filehash: m.filehash || mediaData.filehash,
-                          mediaKey: m.mediaKey || mediaData.mediaKey,
-                          mediaKeyTimestamp: m.mediaKeyTimestamp || mediaData.mediaKeyTimestamp,
-                          type: m.type || 'ptt',
-                          signal: new AbortController().signal,
-                          downloadQpl: {
-                            addAnnotations: function () { return this; },
-                            addPoint: function () { return this; }
-                          }
-                        });
-
-                        if (decryptedMedia && window.WWebJS && window.WWebJS.arrayBufferToBase64Async) {
-                          const b64 = await window.WWebJS.arrayBufferToBase64Async(decryptedMedia);
-                          return { data: b64, mimetype: m.mimetype || mediaData.mimetype || 'audio/ogg', logs };
-                        }
-                      }
-
-                      return { error: 'No media extracted after all fallbacks', logs };
-                    } catch (e) {
-                      return { error: `Exception in evaluate: ${e.message}`, logs };
-                    }
-                  }, messageId, fromJid);
-
-                  if (evalResult && evalResult.data) {
-                    media = { data: evalResult.data, mimetype: evalResult.mimetype };
-                  } else if (evalResult && evalResult.error) {
-                    console.log(`🎙️ [${sessionName}] Audio extraction detail: ${evalResult.error} | logs: ${JSON.stringify(evalResult.logs)}`);
-                  }
-                } catch (e) {
-                  console.warn(`⚠️ [${sessionName}] Evaluate execution error: ${e.message}`);
-                }
-              }
-
-              if (media && media.data) {
-                audioBase64 = media.data;
-                audioMime = media.mimetype ? media.mimetype.split(';')[0] : 'audio/ogg';
-                console.log(`🎙️ [${sessionName}] Voice note downloaded successfully (${Math.round(audioBase64.length / 1024)} KB, ${audioMime})`);
-                break;
-              }
-            } catch (e) {
-              console.warn(`⚠️ [${sessionName}] Could not download voice note (attempt ${attempt}): ${e?.message || e}`);
-            }
-            await new Promise(r => setTimeout(r, 600));
+        // Ignore inbound non-text messages completely (voice notes, audio, images without caption, stickers)
+        if (!isFromMe && !body.trim()) {
+          if (hasMedia) {
+            console.log(`🔇 [${sessionName}] Skipping inbound non-text/voice/media message from ${fromJid}`);
           }
-        }
-
-        // Skip inbound non-voice media-only messages (silent images, stickers, videos with NO text caption)
-        if (!isFromMe && !body.trim() && hasMedia && !isVoice) {
-          console.log(`📷 [${sessionName}] Skipping inbound media-only message (no text, non-voice) from ${fromJid}`);
           return;
         }
 
         const timestamp = msg.timestamp || Math.floor(Date.now() / 1000);
-        const nowSec = Math.floor(Date.now() / 1000);
 
-        // Skip historical messages synced from phone during startup (older than 60 seconds)
-        // Ensures each new session starts completely fresh with 0 backlog
-        if (nowSec - Number(timestamp) > 60) {
-          console.log(`⌛ [${sessionName}] Skipping historical synced message (${nowSec - Number(timestamp)}s old): ${messageId}`);
+        // Ignore old historical phone-sync messages older than 5 minutes before engine launch.
+        // Never drop messages arriving after launch (e.g. during brief Wi-Fi/power glitches).
+        if (Number(timestamp) < ENGINE_LAUNCH_CUTOFF_SEC) {
+          console.log(`⌛ [${sessionName}] Skipping pre-launch historical synced message: ${messageId}`);
           return;
         }
 
         if (isFromMe) {
-          // Outbound message sent by human from phone/web -> triggers Human Takeover in backend
           const customerPhone = toJid.split('@')[0];
           console.log(`📤 [${sessionName}] Outbound message to ${toJid}: "${body.slice(0, 50)}"`);
           sendWebhookPayload({
@@ -955,25 +877,20 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
               fromMe: true,
               timestamp: timestamp,
               hasMedia: hasMedia,
-              type: msgType,
-              isVoice: isVoice
+              type: msgType
             }
           });
         } else {
-          // Inbound customer message (saved contacts, @lid, @c.us, active chats)
           const senderIdOnly = fromJid.split('@')[0];
-          // Use in-memory pushname directly from message model to avoid heavy CDP evaluate
           let pushName = msg.notifyName || (msg._data && (msg._data.notifyName || msg._data.verifiedName));
           let realPhoneNumber = null;
 
           if (fromJid.endsWith('@lid')) {
             realPhoneNumber = await resolveLidToPhone(sessionObj.client, fromJid);
           } else {
-            // For standard @c.us, senderPhone is directly the user digits of JID (0ms, 0 CDP calls)
             realPhoneNumber = senderIdOnly;
           }
 
-          // Second O(1) label check using resolved phone number (handles @lid <-> @c.us label storage)
           if (realPhoneNumber && isChatIgnoredByLabel(sessionObj, ignoredLabelsConfig, fromJid, realPhoneNumber)) {
             console.log(`🏷️ [${sessionName}] Skipping message from ignored WhatsApp label chat (resolved phone): ${fromJid} -> ${realPhoneNumber}`);
             return;
@@ -983,10 +900,10 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
           if (!pushName || pushName === senderIdOnly) {
             pushName = senderPhone;
           }
-          const displayBody = body || (isVoice ? '🎤 [Voice Note]' : '');
+          const displayBody = body;
           const myWid = (sessionObj.client && sessionObj.client.info && sessionObj.client.info.wid && sessionObj.client.info.wid._serialized) || '';
           const { quotedBody, quotedFromMe } = extractQuotedInfo(msg._data, myWid);
-          console.log(`📩 [${sessionName}] Inbound message from ${pushName} (${fromJid}${realPhoneNumber ? ` -> ${realPhoneNumber}` : ''}): "${displayBody.slice(0, 80)}"${quotedBody ? ` [Quoted: "${quotedBody.slice(0, 40)}"]` : ''} (isVoice: ${isVoice})`);
+          console.log(`📩 [${sessionName}] Inbound message from ${pushName} (${fromJid}${realPhoneNumber ? ` -> ${realPhoneNumber}` : ''}): "${displayBody.slice(0, 80)}"${quotedBody ? ` [Quoted: "${quotedBody.slice(0, 40)}"]` : ''}`);
           sendWebhookPayload({
             event: 'message',
             session: sessionName,
@@ -1005,10 +922,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
               fromMe: false,
               timestamp: timestamp,
               hasMedia: hasMedia,
-              type: msgType,
-              isVoice: isVoice,
-              mediaData: audioBase64,
-              mimeType: audioMime
+              type: msgType
             }
           });
         }
@@ -1022,18 +936,64 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
     client.on('message_create', handleAnyMessage);
 
     try {
-      client.initialize().catch(err => {
-        safeReleaseSlot();
-        console.error(`❌ [${sessionName}] client.initialize() error:`, err?.message || err);
-        sessionObj.status = 'STOPPED';
-        sessionObj.error = err?.message || String(err);
-      });
+      client.initialize()
+        .then(async () => {
+          if (sessionObj.client !== client) return;
+          sessionObj.initRetryCount = 0;
+          await enforceSingleTab();
+        })
+        .catch(async (err) => {
+          safeReleaseSlot();
+          if (sessionObj.client !== client) return;
+          const errMsg = err?.message || String(err);
+          console.error(`❌ [${sessionName}] client.initialize() error:`, errMsg);
+          sessionObj.status = 'STOPPED';
+          sessionObj.error = errMsg;
+          sessionObj.client = null;
+          try {
+            await Promise.race([
+              client.destroy().catch(() => {}),
+              new Promise((r) => setTimeout(r, 4000)),
+            ]);
+          } catch (_) {}
+
+          sendWebhookPayload({
+            event: 'session.status',
+            session: sessionName,
+            payload: { status: 'STOPPED', session: sessionName, error: errMsg }
+          });
+
+          const frameErr = /detached|context was destroyed|ERR_ABORTED|Target closed/i.test(errMsg);
+          const timeoutErr = /timed out|timeout/i.test(errMsg);
+          const tries = sessionObj.initRetryCount || 0;
+          const maxRetries = frameErr ? 2 : (timeoutErr ? 1 : 0);
+          if (!isShuttingDown && (frameErr || timeoutErr) && tries < maxRetries) {
+            sessionObj.initRetryCount = tries + 1;
+            const retryMs = timeoutErr ? 4000 : 2500;
+            console.log(`🔄 [${sessionName}] Launch interruption (${timeoutErr ? 'timeout' : 'transient'}) — retrying (${sessionObj.initRetryCount}/${maxRetries}) in ${(retryMs / 1000).toFixed(1)}s...`);
+            if (sessionObj.reconnectTimer) clearTimeout(sessionObj.reconnectTimer);
+            sessionObj.reconnectTimer = setTimeout(() => {
+              sessionObj.reconnectTimer = null;
+              if (!isShuttingDown && sessionObj.status === 'STOPPED') {
+                startWWebSession(sessionName, false).catch(() => {});
+              }
+            }, retryMs);
+          }
+        });
     } catch (err) {
       safeReleaseSlot();
       console.error(`❌ [${sessionName}] Launch exception:`, err);
       sessionObj.status = 'STOPPED';
       sessionObj.error = err?.message || String(err);
+      sendWebhookPayload({
+        event: 'session.status',
+        session: sessionName,
+        payload: { status: 'STOPPED', session: sessionName, error: sessionObj.error }
+      });
     }
+    })().catch((err) => {
+      console.error(`❌ [${sessionName}] Serialized launch error:`, err?.message || err);
+    });
 
     return sessionObj;
   })();
@@ -1056,84 +1016,6 @@ app.get('/health', (req, res) => {
   const sessionName = req.query.session || 'default';
   const sessionObj = sessionsMap.get(sessionName);
   res.json({ status: 'OK', session: sessionObj ? sessionObj.status : 'STOPPED' });
-});
-
-app.get('/api/debug/msg', async (req, res) => {
-  const sessionName = req.query.session || 'default';
-  const msgId = req.query.msgId;
-  const sessionObj = sessionsMap.get(sessionName);
-  if (!sessionObj || !sessionObj.client || !sessionObj.client.pupPage) {
-    return res.status(503).json({ error: 'Session not active' });
-  }
-
-  try {
-    const diag = await sessionObj.client.pupPage.evaluate(async (targetId) => {
-      const collections = window.require ? window.require('WAWebCollections') : null;
-      if (!collections || !collections.Msg) return { error: 'WAWebCollections not available' };
-      
-      const allMsgs = collections.Msg.getModelsArray ? collections.Msg.getModelsArray() : (collections.Msg.models || []);
-      const pttMsgs = allMsgs.filter(m => m.type === 'ptt' || m.type === 'audio' || (m.mediaData && m.mediaData.type === 'ptt')).slice(-5);
-      
-      const summary = pttMsgs.map(m => ({
-        id: m.id ? (m.id._serialized || m.id) : null,
-        type: m.type,
-        mimetype: m.mimetype,
-        directPath: m.directPath,
-        mediaData: m.mediaData ? {
-          type: m.mediaData.type,
-          mediaStage: m.mediaData.mediaStage,
-          directPath: m.mediaData.directPath,
-          renderableUrl: m.mediaData.renderableUrl,
-          mimetype: m.mediaData.mimetype,
-          filehash: m.mediaData.filehash ? 'present' : 'none',
-          mediaKey: m.mediaData.mediaKey ? 'present' : 'none'
-        } : null
-      }));
-
-      // Test downloading the last PTT message
-      let testDownload = null;
-      let downloadError = null;
-      if (pttMsgs.length > 0) {
-        const lastMsg = pttMsgs[pttMsgs.length - 1];
-        try {
-          if (lastMsg.downloadMedia && lastMsg.mediaData && lastMsg.mediaData.mediaStage !== 'RESOLVED') {
-            await lastMsg.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1 });
-          }
-          const dm = window.require ? window.require('WAWebDownloadManager') : null;
-          if (dm && dm.downloadManager) {
-            const md = lastMsg.mediaData || {};
-            const buf = await dm.downloadManager.downloadAndMaybeDecrypt({
-              directPath: lastMsg.directPath || md.directPath,
-              encFilehash: lastMsg.encFilehash || md.encFilehash,
-              filehash: lastMsg.filehash || md.filehash,
-              mediaKey: lastMsg.mediaKey || md.mediaKey,
-              mediaKeyTimestamp: lastMsg.mediaKeyTimestamp || md.mediaKeyTimestamp,
-              type: lastMsg.type || 'ptt',
-              signal: new AbortController().signal,
-              downloadQpl: { addAnnotations: () => {}, addPoint: () => {} }
-            });
-            if (buf) {
-              testDownload = { size: buf.byteLength, status: 'SUCCESS' };
-            }
-          }
-        } catch (e) {
-          downloadError = e.message || String(e);
-        }
-      }
-
-      return {
-        totalMsgsInRAM: allMsgs.length,
-        pttCount: pttMsgs.length,
-        recentPtt: summary,
-        testDownload,
-        downloadError
-      };
-    }, msgId);
-
-    res.json(diag);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
 });
 
 app.get('/api/qr', async (req, res) => {
@@ -1166,6 +1048,7 @@ app.get('/api/sessions', (req, res) => {
 });
 
 app.post('/api/sessions/enabled', (req, res) => {
+  hostOrchestratingStart = true;
   const list = Array.isArray(req.body?.sessions) ? req.body.sessions.map(s => String(s || '').trim()).filter(Boolean) : [];
   enabledSessionsFilter = new Set(list);
   console.log(`📋 Synced enabled sessions list from host: [${list.join(', ') || 'none'}]`);
@@ -1173,9 +1056,22 @@ app.post('/api/sessions/enabled', (req, res) => {
 });
 
 app.post('/api/sessions/start', async (req, res) => {
+  hostOrchestratingStart = true;
   const sessionName = req.body.session || 'default';
   const forceNew = Boolean(req.body.scan_qr || req.body.force_new);
   try {
+    const existing = sessionsMap.get(sessionName);
+    if (!forceNew && existing && existing.status === 'WORKING') {
+      sendWebhookPayload({
+        event: 'session.status',
+        session: sessionName,
+        payload: { status: 'WORKING', session: sessionName, phone: existing.phone || '' }
+      });
+      if (existing.client && existing.client.pupPage) {
+        existing.client.pupPage.bringToFront().catch(() => {});
+      }
+      return res.json({ status: 'WORKING', session: sessionName, phone: existing.phone || '' });
+    }
     const sessionObj = await startWWebSession(sessionName, forceNew);
     res.json({ status: sessionObj ? sessionObj.status : 'STARTING', session: sessionName });
   } catch (err) {
@@ -1204,8 +1100,8 @@ app.post('/api/sessions/repair', async (req, res) => {
     }
     await new Promise(r => setTimeout(r, 500));
     const profileDir = path.join(SESSIONS_ROOT_DIR, `session-${sessionName}`);
-    cleanStaleProfileLocks(profileDir);
-    const repairResult = validateAndRepairSessionProfile(profileDir, SESSIONS_BACKUP_DIR, sessionName, {
+    await cleanStaleProfileLocks(profileDir);
+    const repairResult = await validateAndRepairSessionProfile(profileDir, SESSIONS_BACKUP_DIR, sessionName, {
       quarantineBaseDir: SESSIONS_QUARANTINE_DIR,
       forceRollbackIfBackupExists: forceRollback,
     });
@@ -1261,8 +1157,8 @@ app.post('/api/sessions/logout', async (req, res) => {
 
   const sessionDataDir = path.join(SESSIONS_ROOT_DIR, `session-${sessionName}`);
   const sessionBackupDir = path.join(SESSIONS_BACKUP_DIR, `session-${sessionName}`);
-  try { fs.rmSync(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
-  try { fs.rmSync(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
 
   if (sessionObj) {
     sessionObj.status = 'STOPPED';
@@ -1304,8 +1200,8 @@ app.delete('/api/sessions/:session', async (req, res) => {
 
   const sessionDataDir = path.join(SESSIONS_ROOT_DIR, `session-${sessionName}`);
   const sessionBackupDir = path.join(SESSIONS_BACKUP_DIR, `session-${sessionName}`);
-  try { fs.rmSync(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
-  try { fs.rmSync(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionDataDir, { recursive: true, force: true }); } catch (e) {}
+  try { await fsp.rm(sessionBackupDir, { recursive: true, force: true }); } catch (e) {}
 
   sessionsMap.delete(sessionName);
 
@@ -1541,7 +1437,6 @@ app.get('/api/unread-messages', async (req, res) => {
               const quotedTexts = [];
               const priorAgentTexts = [];
               let quotedFromMe = false;
-              let hasVoice = false;
               const unreadLimit = Math.max(unread, 1);
               let collected = 0;
 
@@ -1570,9 +1465,6 @@ app.get('/api/unread-messages', async (req, res) => {
                 if (!lastMsg) {
                   lastMsg = m;
                 }
-                const mType = String(m.type || '').toLowerCase();
-                const mIsVoice = (mType === 'ptt' || mType === 'audio' || mType === 'voice');
-                if (mIsVoice) hasVoice = true;
 
                 // Read inline quoted message model if customer swiped/replied to a specific message
                 const qm = m.quotedMsg || (m._data && m._data.quotedMsg) || null;
@@ -1586,7 +1478,7 @@ app.get('/api/unread-messages', async (req, res) => {
                   }
                 }
 
-                const text = (m.body || m.caption || (mIsVoice ? '🎤 [Voice Note]' : '')).trim();
+                const text = (m.body || m.caption || '').trim();
                 if (text) {
                   unreadTexts.unshift(text); // Preserve chronological order
                 }
@@ -1609,7 +1501,6 @@ app.get('/api/unread-messages', async (req, res) => {
               }
 
               let body = unreadTexts.length > 0 ? unreadTexts.join(" | ") : '';
-              let isVoice = hasVoice;
               let msgId = `UNREAD_${c.id._serialized || c.id.$1 || c.id.user}_${Date.now()}`;
 
               if (lastMsg) {
@@ -1617,16 +1508,13 @@ app.get('/api/unread-messages', async (req, res) => {
                 if (!body) {
                   body = lastMsg.body || lastMsg.caption || '';
                 }
-                const mType = String(lastMsg.type || '').toLowerCase();
-                if (mType === 'ptt' || mType === 'audio' || mType === 'voice') {
-                  isVoice = true;
-                }
               } else if (!body) {
                 body = c.previewMessage ? (c.previewMessage.body || c.previewMessage.caption || '') : '';
               }
 
-              if (isVoice && !body) {
-                body = '🎤 [Voice Note]';
+              // Skip unread chats that contain only voice/media with no text inquiry (voice feature removed)
+              if (!body.trim()) {
+                continue;
               }
 
               const customerName = c.formattedTitle || c.name || (c.contact ? (c.contact.pushname || c.contact.name || '') : '') || '';
@@ -1640,7 +1528,6 @@ app.get('/api/unread-messages', async (req, res) => {
                 quotedBody: quotedTexts.length > 0 ? quotedTexts.join(' | ') : null,
                 quotedFromMe: quotedFromMe,
                 priorAgentContext: priorAgentTexts.length > 0 ? priorAgentTexts.join(' | ') : null,
-                isVoice: isVoice,
                 timestamp: msgTimestamp || Math.floor(Date.now() / 1000)
               });
             }
@@ -1663,7 +1550,6 @@ app.get('/api/unread-messages', async (req, res) => {
                 quotedBody: item.quotedBody || null,
                 quotedFromMe: Boolean(item.quotedFromMe),
                 priorAgentContext: item.priorAgentContext || null,
-                isVoice: item.isVoice,
                 timestamp: item.timestamp,
                 timeFormatted: new Date(item.timestamp * 1000).toLocaleString()
               });
@@ -1738,83 +1624,6 @@ app.post('/api/ignored-labels', async (req, res) => {
   }
 });
 
-app.get('/api/debug/label', async (req, res) => {
-  const sessionName = req.query.session || 'default';
-  const sessionObj = sessionsMap.get(sessionName);
-  if (!sessionObj || !sessionObj.client) return res.status(503).json({ error: 'offline' });
-  try {
-    const debug = await sessionObj.client.pupPage.evaluate(() => {
-      let labelsInfo = [];
-      try {
-        const collections = window.require('WAWebCollections');
-        if (collections && collections.Label) {
-          const raw = collections.Label.getModelsArray ? collections.Label.getModelsArray() : collections.Label.models;
-          labelsInfo = (raw || []).map(l => {
-            const items = l.labelItemCollection ? (l.labelItemCollection.getModelsArray ? l.labelItemCollection.getModelsArray() : (l.labelItemCollection.models || [])) : [];
-            return {
-              id: l.id,
-              name: l.name,
-              itemsCount: items.length,
-              sampleItem: items[0] ? { parentId: items[0].parentId, parentType: items[0].parentType } : null
-            };
-          });
-        }
-      } catch (e) {
-        labelsInfo = [{ error: e.message }];
-      }
-      return {
-        hasWAWebCollections: typeof window.require === 'function',
-        labelsCount: labelsInfo.length,
-        labels: labelsInfo
-      };
-    });
-    res.json(debug);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/debug/test-contact', async (req, res) => {
-  const sessionName = req.query.session || 'default';
-  const sessionObj = sessionsMap.get(sessionName);
-  if (!sessionObj || !sessionObj.client) return res.status(503).json({ error: 'offline' });
-  try {
-    const testResult = await sessionObj.client.pupPage.evaluate(async () => {
-      const collections = window.require('WAWebCollections');
-      const label642 = collections.Label.get('642');
-      const items = label642 ? (label642.labelItemCollection.getModelsArray ? label642.labelItemCollection.getModelsArray() : label642.labelItemCollection.models) : [];
-      const chatItem = items.find(it => it.parentType === 'Chat' && it.parentId);
-      if (!chatItem) return { error: 'no chat item found' };
-
-      const jid = String(chatItem.parentId);
-      const contactObj = collections.Contact ? collections.Contact.get(jid) : null;
-      let resolvedPhone = null;
-      try {
-        if (window.WWebJS && window.WWebJS.enforceLidAndPnRetrieval) {
-          const r = await window.WWebJS.enforceLidAndPnRetrieval(jid);
-          resolvedPhone = r?.phone?._serialized || null;
-        }
-      } catch (e) {
-        resolvedPhone = e.message;
-      }
-
-      return {
-        jid,
-        contactObjKeys: contactObj ? Object.keys(contactObj) : [],
-        contactPhoneNumber: contactObj?.phoneNumber,
-        contactName: contactObj?.name,
-        contactPushname: contactObj?.pushname,
-        contactIsMyContact: contactObj?.isMyContact,
-        contactIsAddressBook: contactObj?.isAddressBookContact,
-        resolvedPhone
-      };
-    });
-    res.json(testResult);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 app.get('/api/labels', async (req, res) => {
   const sessionName = req.query.session || 'default';
   const sessionObj = sessionsMap.get(sessionName);
@@ -1865,6 +1674,19 @@ app.get('/api/labels', async (req, res) => {
   }
 });
 
+app.post('/api/labels/save-contacts/abort', async (req, res) => {
+  const sessionName = (req.body && req.body.session) || 'default';
+  const sessionObj = sessionsMap.get(sessionName);
+  if (sessionObj && sessionObj.client && sessionObj.client.pupPage) {
+    try {
+      await sessionObj.client.pupPage.evaluate(() => {
+        window.__nexusAbortSaveContacts = true;
+      });
+    } catch (_) {}
+  }
+  res.json({ status: 'ABORT_REQUESTED', session: sessionName });
+});
+
 app.post('/api/labels/save-contacts', async (req, res) => {
   const { session, labelId, startOrderId, overwriteExisting } = req.body;
   const sessionName = session || 'default';
@@ -1880,6 +1702,7 @@ app.post('/api/labels/save-contacts', async (req, res) => {
 
   try {
     const saveResult = await sessionObj.client.pupPage.evaluate(async (targetLabelId, startId, overwrite) => {
+      window.__nexusAbortSaveContacts = false;
       const targetStr = String(targetLabelId);
       const matchedJids = new Set();
       const collections = window.require ? window.require('WAWebCollections') : null;
@@ -1923,7 +1746,6 @@ app.post('/api/labels/save-contacts', async (req, res) => {
             pushname = contact.pushname || '';
             contactName = contact.name || contactName;
 
-            // Resolve real phone number instantly from in-memory contact model
             if (contact.phoneNumber && contact.phoneNumber.user) {
               cleanPhone = String(contact.phoneNumber.user);
             } else if (contact.phoneNumber && contact.phoneNumber._serialized) {
@@ -1936,7 +1758,6 @@ app.post('/api/labels/save-contacts', async (req, res) => {
 
             if (!cleanPhone) cleanPhone = String(jid).split('@')[0];
 
-            // Contact is genuinely saved only if in phone address book or has custom contact name
             isSaved = Boolean(
               contact.isAddressBookContact || 
               contact.isMyContact || 
@@ -1962,15 +1783,20 @@ app.post('/api/labels/save-contacts', async (req, res) => {
       // Sort chronologically (earliest orders first)
       chatList.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
-      // 3. Sequential numbering and saving
+      // 3. Sequential numbering and saving (honors abort signal from Stop button)
       let currentId = startId;
       let savedCount = 0;
       let skippedCount = 0;
+      let aborted = false;
       const details = [];
 
       const saveAction = window.require ? window.require('WAWebSaveContactAction') : null;
 
       for (const chat of chatList) {
+        if (window.__nexusAbortSaveContacts) {
+          aborted = true;
+          break;
+        }
         if (chat.isSaved && !overwrite) {
           skippedCount++;
           details.push({
@@ -1987,7 +1813,6 @@ app.post('/api/labels/save-contacts', async (req, res) => {
         currentId++;
         let success = false;
 
-        // Action A: Save to WhatsApp address book with race protection
         try {
           if (saveAction && saveAction.saveContactAction && chat.phone) {
             const p = saveAction.saveContactAction({
@@ -2003,7 +1828,6 @@ app.post('/api/labels/save-contacts', async (req, res) => {
           }
         } catch (e) {}
 
-        // Action B: Update local contact display name model
         try {
           const c = collections.Contact ? collections.Contact.get(chat.jid) : null;
           if (c) {
@@ -2024,12 +1848,12 @@ app.post('/api/labels/save-contacts', async (req, res) => {
           status: 'OK'
         });
 
-        // Small 100ms pause between saves
         await new Promise(r => setTimeout(r, 100));
       }
 
       return {
-        status: 'SUCCESS',
+        status: aborted ? 'ABORTED' : 'SUCCESS',
+        aborted,
         totalChats: chatList.length,
         savedCount: savedCount,
         skippedCount: skippedCount,
@@ -2042,7 +1866,7 @@ app.post('/api/labels/save-contacts', async (req, res) => {
       return res.status(500).json({ error: saveResult.error });
     }
 
-    console.log(`🏷️ [${sessionName}] Order Saver completed: ${saveResult.savedCount} saved, ${saveResult.skippedCount} skipped.`);
+    console.log(`🏷️ [${sessionName}] Order Saver finished (${saveResult.status}): ${saveResult.savedCount} saved, ${saveResult.skippedCount} skipped.`);
     res.json(saveResult);
 
   } catch (err) {
@@ -2057,6 +1881,7 @@ async function gracefulShutdownEngine(sourceSignal = 'API') {
   console.log(`🛑 [${sourceSignal}] Graceful shutdown started. Flushing & closing browsers...`);
 
   const workingSessionsToBackup = [];
+  const destroyTasks = [];
 
   for (const [sName, sessionObj] of sessionsMap.entries()) {
     if (!sessionObj) continue;
@@ -2068,28 +1893,37 @@ async function gracefulShutdownEngine(sourceSignal = 'API') {
       clearTimeout(sessionObj.reconnectTimer);
       sessionObj.reconnectTimer = null;
     }
-    const wasWorking = sessionObj.status === 'WORKING';
-    if (wasWorking) {
+    if (sessionObj.status === 'WORKING') {
       workingSessionsToBackup.push(sName);
     }
     if (sessionObj.client) {
-      try {
-        console.log(`Closing browser for [${sName}]...`);
-        await sessionObj.client.destroy();
-      } catch (e) {}
+      const c = sessionObj.client;
+      console.log(`Closing browser for [${sName}]...`);
+      destroyTasks.push(
+        Promise.race([
+          c.destroy().catch(() => {}),
+          new Promise((r) => setTimeout(r, 6000)),
+        ])
+      );
     }
   }
 
+  if (destroyTasks.length > 0) {
+    await Promise.allSettled(destroyTasks);
+  }
+
   if (workingSessionsToBackup.length > 0) {
-    // Allow Windows OS handles on LevelDB LOCK / WAL files to close cleanly before cold snapshot
+    // Allow Windows OS handles on LevelDB LOCK/WAL files to release cleanly, then back up in parallel
     await new Promise(r => setTimeout(r, 600));
-    for (const sName of workingSessionsToBackup) {
-      const profileDir = path.join(SESSIONS_ROOT_DIR, `session-${sName}`);
-      const bkRes = commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sName);
-      if (bkRes.ok) {
-        console.log(`💾 [${sName}] Shutdown cold A/B backup committed (${bkRes.slot}).`);
-      }
-    }
+    await Promise.allSettled(
+      workingSessionsToBackup.map(async (sName) => {
+        const profileDir = path.join(SESSIONS_ROOT_DIR, `session-${sName}`);
+        const bkRes = await commitColdSessionBackup(profileDir, SESSIONS_BACKUP_DIR, sName);
+        if (bkRes.ok) {
+          console.log(`💾 [${sName}] Shutdown cold A/B backup committed (${bkRes.slot}).`);
+        }
+      })
+    );
   }
 
   process.exit(0);
@@ -2105,20 +1939,20 @@ app.post('/api/shutdown', async (req, res) => {
   }, 50);
 });
 
-// Start Express Server & Auto-Restore Allowed Saved Sessions Sequentially
+// Start Express Server & Auto-Restore Allowed Saved Sessions (when not already driven by Python host)
 app.listen(PORT, async () => {
   console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://localhost:${PORT}`);
-  pruneWwebjsCache(WWEB_CACHE_DIR, 5);
+  pruneWwebjsCache(WWEB_CACHE_DIR, 5).catch(() => {});
 
-  // Brief window allows Python host (main.py) to push /api/sessions/enabled before auto-starting orphaned/disabled folders
-  await new Promise(r => setTimeout(r, 2800));
-  if (isShuttingDown) return;
+  // Wait briefly so Python host (main.py) can orchestrate enabled accounts without race
+  await new Promise(r => setTimeout(r, 2500));
+  if (isShuttingDown || hostOrchestratingStart) return;
 
-  if (fs.existsSync(SESSIONS_ROOT_DIR)) {
-    const folders = fs.readdirSync(SESSIONS_ROOT_DIR);
-    const sessionFolders = folders.filter(f => f.startsWith('session-'));
+  try {
+    const entries = await fsp.readdir(SESSIONS_ROOT_DIR, { withFileTypes: true });
+    const sessionFolders = entries.filter(e => e.isDirectory() && e.name.startsWith('session-')).map(e => e.name);
     for (const folder of sessionFolders) {
-      if (isShuttingDown) break;
+      if (isShuttingDown || hostOrchestratingStart) break;
       const sessionName = folder.replace('session-', '');
       if (enabledSessionsFilter !== null && !enabledSessionsFilter.has(sessionName)) {
         console.log(`⏭️ Skipping auto-start for disabled/unregistered folder [${sessionName}]`);
@@ -2131,5 +1965,5 @@ app.listen(PORT, async () => {
         });
       }
     }
-  }
+  } catch (_) {}
 });

@@ -101,13 +101,13 @@ class MainWindow(QMainWindow):
         self.session_status_received.emit(status, payload)
 
     def _handle_session_status_on_main_thread(self, status: str, payload: dict):
-        self.sidebar.update_session_status(status)
         session_name = payload.get("session") or payload.get("session_name", "default")
         phone = payload.get("phone", "")
         error = payload.get("error", "")
 
-        # Update DB account status
+        # Update DB account status first, then refresh Sidebar & Accounts views non-blockingly
         db.update_account_status(session_name, status, phone_number=phone, last_error=error)
+        self.sidebar.update_session_status(status)
         self.page_accounts.refresh_accounts_matrix()
 
     def _connect_rule_signals(self):
@@ -210,13 +210,21 @@ class MainWindow(QMainWindow):
         self.refresh_rules_matrix()
 
     def closeEvent(self, event):
+        from urllib.parse import urlparse
+        if hasattr(self, "timer") and self.timer:
+            self.timer.stop()
+        if hasattr(self, "queue_processor") and self.queue_processor:
+            try:
+                self.queue_processor.stop()
+            except Exception:
+                pass
         try:
             db.clear_activity_logs()
         except Exception:
             pass
         w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
         try:
-            port = int(w_url.split(":")[-1])
+            port = urlparse(w_url).port or 3000
         except Exception:
             port = 3000
         WAHALauncher.stop_waha_engine(port=port)

@@ -1,8 +1,9 @@
 import json
 import logging
 import asyncio
+import time
 from typing import Dict, Any, Callable, Optional
-from fastapi import FastAPI, Request, Response, BackgroundTasks
+from fastapi import FastAPI, Request, Response
 import uvicorn
 
 from database import (
@@ -17,6 +18,10 @@ from database import (
 )
 
 app = FastAPI(title="NexusAutomata Webhook Gateway")
+
+# Ignore pre-launch historical sync older than 5 minutes before engine start;
+# never drop live or delayed messages received after startup.
+_WEBHOOK_LAUNCH_CUTOFF_TS = time.time() - 300.0
 
 # Per-session status registry — supports multi-account (session_name -> status string)
 _session_status_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None
@@ -73,33 +78,28 @@ async def receive_webhook(request: Request):
     if event_type == "message":
         message_id = payload.get("id")
         chat_id = payload.get("from")
-        body = payload.get("body", "")
-        from_me = payload.get("fromMe", False)
+        body = payload.get("body", "") or ""
+        from_me = bool(payload.get("fromMe", False))
         msg_type = str(payload.get("type", "")).lower()
-        has_media = bool(payload.get("hasMedia", False))
-        media_data = payload.get("mediaData")
-        is_voice = bool(payload.get("isVoice", False)) or msg_type in ["ptt", "audio", "voice"] or bool(media_data)
+        has_media = bool(payload.get("hasMedia", False)) or msg_type in ("ptt", "audio", "voice", "image", "video", "document", "sticker")
 
-        # If message was manually sent by Human VA from phone/web, activate Human Takeover (Feature 2)
+        # Outbound message manually sent by Human VA triggers Human Takeover (including manual media/voice notes)
         if from_me:
             customer_chat_id = payload.get("to") or payload.get("chatId") or chat_id
             if customer_chat_id:
                 def _handle_human_reply():
-                    # Ignore bot's own outgoing echo (matching text or inflight media) without blocking distinct manual human follow-ups
-                    if body and body.strip():
+                    if body.strip():
                         if is_bot_echo_message(customer_chat_id, body):
                             return "ignored_bot_reply"
-                    elif has_media or is_voice:
+                    elif has_media:
                         if is_bot_echo_message(customer_chat_id, "__MEDIA__"):
                             return "ignored_bot_reply"
 
-                    # 3. Ignore historical sync messages older than 60 seconds
                     msg_timestamp = payload.get("t") or payload.get("timestamp")
                     is_historical = False
                     if msg_timestamp:
-                        import time
                         try:
-                            if time.time() - float(msg_timestamp) > 60:
+                            if float(msg_timestamp) < _WEBHOOK_LAUNCH_CUTOFF_TS:
                                 is_historical = True
                         except Exception:
                             pass
@@ -114,10 +114,8 @@ async def receive_webhook(request: Request):
                             set_human_takeover(customer_chat_id, takeover_mins)
                             logging.info(f"🤝 Human agent manual reply to {customer_chat_id} via [{session}]. Bot auto-reply paused for {takeover_mins} mins.")
 
-                        # Save genuine human agent's manual reply to AI conversation history so AI has true context
-                        if body and body.strip() and not is_voice:
+                        if body.strip() and msg_type not in ("ptt", "audio", "voice"):
                             trimmed_body = body.strip()
-                            # Guard against base64 media data, images, or JSON metadata leaks
                             is_base64_media = (
                                 trimmed_body.startswith(("/9j/", "data:image", "data:audio", "data:video", "data:application", "iVBORw0KGgo")) or
                                 (len(trimmed_body) > 300 and " " not in trimmed_body[:150])
@@ -150,77 +148,68 @@ async def receive_webhook(request: Request):
 
         quoted_body = (payload.get("quotedBody") or "").strip()
         quote_tag = f", quoted: '{quoted_body[:40]}'" if quoted_body else ""
-        logging.info(f"📩 Webhook received message {message_id} from {chat_id} (body: '{body[:60]}'{quote_tag}, isVoice: {is_voice}) via [{session}]")
+        logging.info(f"📩 Webhook received message {message_id} from {chat_id} (body: '{body[:60]}'{quote_tag}) via [{session}]")
 
         if not message_id or not chat_id:
             logging.warning("Received message payload without id or from")
             return {"status": "ignored_invalid"}
 
-        # Ignore Status Broadcasts
         if "@broadcast" in chat_id or chat_id == "status@broadcast":
             return {"status": "ignored_broadcast"}
 
-        # Ignore Group Messages Filter (Setting: ignore_groups)
-        ignore_groups = get_setting("ignore_groups", "1") == "1"
-        if ignore_groups and (chat_id.endswith("@g.us") or "@g.us" in chat_id):
-            logging.info(f"Ignore group filter active: dropped message from group {chat_id}")
-            return {"status": "ignored_group"}
+        # Ignore inbound non-text messages (voice notes, silent media, empty placeholders)
+        if not body.strip():
+            status_tag = "ignored_media_no_body" if has_media else "ignored_empty"
+            return {"status": status_tag}
 
-        # Ignored Numbers / Do Not Automate Filter (Setting: ignored_numbers_enabled)
-        sender_phone = payload.get("phone") or payload.get("realPhone") or ""
-        real_phone = payload.get("realPhone") or ""
-
-        # Auto-record LID to Phone mapping if available
-        if "@lid" in chat_id and (real_phone or (sender_phone and not sender_phone.startswith(chat_id.split("@")[0]))):
-            remember_lid_mapping(chat_id, real_phone or sender_phone)
-
-        if (
-            is_number_excluded(chat_id, session_name=session) or
-            (sender_phone and is_number_excluded(sender_phone, session_name=session)) or
-            (real_phone and is_number_excluded(real_phone, session_name=session))
-        ):
-            logging.info(f"🛡️ Ignored Numbers filter: Dropped message {message_id} from {chat_id} (phone: {sender_phone}) via [{session}] (Exemption active)")
-            return {"status": "ignored_excluded_number"}
-
-        # Ignore empty/undecrypted placeholders awaiting retry decryption (unless it is a voice note)
-        if not from_me and not body and not has_media and not is_voice:
-            logging.info(f"⏳ Ignoring empty/undecrypted placeholder for message {message_id}, waiting for decrypted update...")
-            return {"status": "ignored_empty"}
-
-        # Ignore media-only messages without text caption (silent images, stickers, videos), but ALLOW voice notes
-        if not from_me and not body.strip() and has_media and not is_voice:
-            logging.info(f"📷 Dropping inbound media-only message {message_id} from {chat_id} (no text caption)")
-            return {"status": "ignored_media_no_body"}
-
-        # Ignore historical sync messages older than 60 seconds (synced during startup)
+        # Ignore historical phone-sync messages older than 5 minutes before launch;
+        # never drop delayed messages received after startup.
         msg_timestamp = payload.get("timestamp") or payload.get("t")
         if msg_timestamp:
-            import time
             try:
-                if time.time() - float(msg_timestamp) > 60:
-                    logging.info(f"⌛ Dropping historical synced message {message_id} ({time.time() - float(msg_timestamp):.0f}s old)")
+                if float(msg_timestamp) < _WEBHOOK_LAUNCH_CUTOFF_TS:
+                    logging.info(f"⌛ Dropping pre-launch historical synced message {message_id}")
                     return {"status": "ignored_historical"}
             except Exception:
                 pass
 
-        # Deduplication Filter (Section 3.1 & FR-08)
-        if is_message_duplicate(message_id):
-            logging.info(f"Deduplication filter dropped repeat message: {message_id}")
-            return {"status": "duplicate_dropped"}
-
-        # Enqueue into durable SQLite-WAL queue
+        sender_phone = payload.get("phone") or payload.get("realPhone") or ""
+        real_phone = payload.get("realPhone") or ""
         raw_json = json.dumps(data)
-        success = enqueue_inbound_message(message_id, chat_id, body, raw_json, session_name=session)
-        if success:
+
+        def _process_inbound_sync() -> str:
+            ignore_groups = get_setting("ignore_groups", "1") == "1"
+            if ignore_groups and (chat_id.endswith("@g.us") or "@g.us" in chat_id):
+                logging.info(f"Ignore group filter active: dropped message from group {chat_id}")
+                return "ignored_group"
+
+            if "@lid" in chat_id and (real_phone or (sender_phone and not sender_phone.startswith(chat_id.split("@")[0]))):
+                remember_lid_mapping(chat_id, real_phone or sender_phone)
+
+            if (
+                is_number_excluded(chat_id, session_name=session) or
+                (sender_phone and is_number_excluded(sender_phone, session_name=session)) or
+                (real_phone and is_number_excluded(real_phone, session_name=session))
+            ):
+                logging.info(f"🛡️ Ignored Numbers filter: Dropped message {message_id} from {chat_id} (phone: {sender_phone}) via [{session}] (Exemption active)")
+                return "ignored_excluded_number"
+
+            if is_message_duplicate(message_id):
+                logging.info(f"Deduplication filter dropped repeat message: {message_id}")
+                return "duplicate_dropped"
+
+            success = enqueue_inbound_message(message_id, chat_id, body, raw_json, session_name=session)
+            return "enqueued" if success else "enqueue_failed"
+
+        result_status = await asyncio.to_thread(_process_inbound_sync)
+        if result_status == "enqueued":
             logging.info(f"Message enqueued: {message_id} from {chat_id} via session [{session}]")
             if _message_enqueued_callback:
                 try:
                     _message_enqueued_callback()
                 except Exception as e:
                     logging.warning(f"Error calling message enqueued callback: {e}")
-            return {"status": "enqueued"}
-        else:
-            return {"status": "enqueue_failed"}
+        return {"status": result_status}
 
     return {"status": "ignored_event"}
 

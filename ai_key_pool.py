@@ -15,7 +15,7 @@ ALL_KEY_REFS = [
     {"slot": 2, "ref": "nexus_ai_key_2", "name": "Gemini Key 2 (Secondary)", "provider": "gemini"},
     {"slot": 3, "ref": "nexus_ai_key_3", "name": "Gemini Key 3 (Tertiary)", "provider": "gemini"},
     {"slot": 4, "ref": "nexus_openrouter_key", "name": "OpenRouter Key (Failover LLM)", "provider": "openrouter"},
-    {"slot": 5, "ref": "nexus_groq_key", "name": "Groq Cloud Key (Whisper V3 & LLM)", "provider": "groq"},
+    {"slot": 5, "ref": "nexus_groq_key", "name": "Groq Cloud Key (LLM Failover)", "provider": "groq"},
 ]
 
 KEY_REFS = [item["ref"] for item in ALL_KEY_REFS]
@@ -24,8 +24,8 @@ KEY_REFS = [item["ref"] for item in ALL_KEY_REFS]
 class AIKeyPool:
     """
     Thread-safe 5-Slot Smart Multi-Provider Key Pool.
-    Distributes requests across 3 Gemini keys, auto-fails over to OpenRouter (Slot 4)
-    and Groq Cloud (Slot 5), with ultra-fast Groq Whisper audio transcription.
+    Distributes requests across 3 Gemini keys, auto-fails over to Groq Cloud (Slot 5)
+    and OpenRouter (Slot 4) for fast text LLM responses.
     """
     _instance = None
     _lock = threading.Lock()

@@ -177,7 +177,7 @@ class UnreadCatchUpPage(QWidget):
         v_prog.setSpacing(6)
 
         row_gov_text = QHBoxLayout()
-        lbl_shield = QLabel("⚡ Fast Reply Mode: Inquiries are queued and processed with your configured 0.5s speed.")
+        lbl_shield = QLabel("⚡ Fast Reply Mode: Inquiries are queued and processed through your configured Send-Rate Governor pacing.")
         lbl_shield.setStyleSheet("font-size: 11px; color: #8B949E;")
         row_gov_text.addWidget(lbl_shield)
         row_gov_text.addStretch()
@@ -311,8 +311,6 @@ class UnreadCatchUpPage(QWidget):
             self.table.setItem(idx, 2, QTableWidgetItem(display_cust))
 
             body_text = m.get("body", "")
-            if m.get("isVoice"):
-                body_text = f"🎤 [Voice Note] {body_text}".strip()
             self.table.setItem(idx, 3, QTableWidgetItem(body_text))
 
             item_cnt = QTableWidgetItem(f"{m.get('unreadCount', 1)} msg")
@@ -333,7 +331,7 @@ class UnreadCatchUpPage(QWidget):
         self._update_counts()
 
     def _on_row_check_changed(self, idx: int, state: int):
-        if state == 2:
+        if state == Qt.CheckState.Checked.value:
             self._selected_indices.add(idx)
         else:
             self._selected_indices.discard(idx)
@@ -368,7 +366,7 @@ class UnreadCatchUpPage(QWidget):
         reply = QMessageBox.question(
             self, "Confirm Catch-Up Auto-Replies",
             f"Are you sure you want to start automated catch-up replies for {len(selected_msgs)} unread customer inquiries?\n\n"
-            "⚡ Inquiries will be processed at your configured 0.5s speed.",
+            "⚡ Inquiries will be queued safely through your configured Send-Rate Governor pacing.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -388,7 +386,6 @@ class UnreadCatchUpPage(QWidget):
             chat_id = m.get("chatId", "")
             body = m.get("body", "")
             session_name = m.get("session", "default")
-            is_voice = m.get("isVoice", False)
 
             if not chat_id:
                 continue
@@ -403,9 +400,7 @@ class UnreadCatchUpPage(QWidget):
                     "quotedBody": m.get("quotedBody"),
                     "quotedFromMe": m.get("quotedFromMe", False),
                     "priorAgentContext": m.get("priorAgentContext"),
-                    "isVoice": is_voice,
                     "fromMe": False,
-                    "mediaData": m.get("mediaData"),
                     "name": m.get("customerName", ""),
                     "timestamp": m.get("timestamp")
                 }

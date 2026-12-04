@@ -33,24 +33,19 @@ def start_queue_worker_thread(processor: DurableQueueProcessor):
     t.start()
     logging.info("Durable Queue Processor worker thread started.")
 
-def auto_start_engine():
-    w_url = get_setting("waha_url", "http://localhost:3000")
-    try:
-        parsed = urlparse(w_url)
-        port = parsed.port or 3000
-    except Exception:
-        port = 3000
-    success, msg = WAHALauncher.start_waha_engine(port=port)
-    logging.info(f"Auto-Start Engine: {msg}")
-
-
-def kickstart_all_sessions():
+def startup_engine_and_sessions():
     """
-    After the engine boots, syncs enabled sessions and requests sequential startup
-    for every linked account in the DB. The Node engine handles 1-by-1 HDD serialization.
+    Sequenced startup pipeline (eliminates engine-boot vs kickstart race):
+    1. Sync any offline session folders/backups to SQLite asynchronously.
+    2. Start WhatsApp Web engine (when autostart_engine=1) and wait for /health.
+    3. Push enabled-session allowlist & trigger linked session launches sequentially.
     """
     import time
-    time.sleep(1.5)
+    try:
+        from database import sync_session_folders_to_db
+        sync_session_folders_to_db()
+    except Exception as e:
+        logging.warning(f"Session folder sync error: {e}")
 
     w_url = get_setting("waha_url", "http://localhost:3000").rstrip("/")
     try:
@@ -59,45 +54,53 @@ def kickstart_all_sessions():
     except Exception:
         port = 3000
 
-    if not WAHALauncher.is_waha_server_running(port=port):
-        WAHALauncher.start_waha_engine(port=port)
-        time.sleep(1.5)
+    autostart = get_setting("autostart_engine", "1") == "1"
+    if autostart or WAHALauncher.is_waha_server_running(port=port):
+        if not WAHALauncher.is_waha_server_running(port=port):
+            success, msg = WAHALauncher.start_waha_engine(port=port)
+            logging.info(f"Auto-Start Engine: {msg}")
+            for _ in range(16):
+                if WAHALauncher.is_waha_server_running(port=port):
+                    break
+                time.sleep(0.5)
 
-    try:
-        from waha_client import WAHAClient
-        accounts = get_all_accounts()
-        started = WAHAClient().start_enabled_sessions_sync(accounts, require_linked=True)
-        logging.info(f"Auto-kickstart completed: triggered {started} linked session(s) via sequential engine queue.")
-    except Exception as e:
-        logging.warning(f"Auto-kickstart sequence error: {e}")
+        if WAHALauncher.is_waha_server_running(port=port):
+            try:
+                from waha_client import WAHAClient
+                accounts = get_all_accounts()
+                started = WAHAClient().start_enabled_sessions_sync(accounts, require_linked=True)
+                logging.info(f"Auto-kickstart completed: triggered {started} linked session(s).")
+            except Exception as e:
+                logging.warning(f"Auto-kickstart sequence error: {e}")
 
 def main():
-    # 1. Initialize SQLite database and WAL mode (also runs sync_session_folders_to_db ONCE)
+    # 1. Initialize SQLite database schema & WAL mode
     init_db()
     logging.info("SQLite Database initialized with WAL mode.")
 
     # 2. Start Webhook Gateway Server
     start_webhook_background_thread()
 
-    # 3. Start Durable Queue Consumer Loop (Event-Driven & Parallel, tuned for 4C/4T CPU)
-    processor = DurableQueueProcessor(max_concurrent_workers=2)
+    # 3. Start Durable Queue Consumer Loop
+    processor = DurableQueueProcessor(max_concurrent_workers=4)
     set_message_enqueued_callback(processor.notify_new_message)
     start_queue_worker_thread(processor)
 
-    # 4. Auto-start WhatsApp Engine in background (non-blocking for instant GUI launch)
-    threading.Thread(target=auto_start_engine, daemon=True).start()
+    # 4. Coordinated background startup for session sync + engine + linked accounts
+    threading.Thread(target=startup_engine_and_sessions, daemon=True).start()
 
-    # 5. Kickstart all previously-linked sessions in background (non-blocking)
-    threading.Thread(target=kickstart_all_sessions, daemon=True).start()
-
-    # 6. Launch PyQt6 Desktop Application
+    # 5. Launch PyQt6 Desktop Application
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
     def _on_app_exit():
         try:
+            processor.stop()
+        except Exception:
+            pass
+        try:
             w_url = get_setting("waha_url", "http://localhost:3000")
-            port = int(w_url.rstrip("/").split(":")[-1])
+            port = urlparse(w_url).port or 3000
         except Exception:
             port = 3000
         WAHALauncher.stop_waha_engine(port=port)

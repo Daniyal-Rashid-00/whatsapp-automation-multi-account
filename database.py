@@ -111,14 +111,20 @@ def init_db():
     );
     """)
     
-    # Send Log
+    # Send Log (tracks per-account outbound replies cleanly)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS send_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_id TEXT NOT NULL,
+        session_name TEXT DEFAULT 'default',
         sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
+
+    try:
+        cursor.execute("ALTER TABLE send_log ADD COLUMN session_name TEXT DEFAULT 'default';")
+    except sqlite3.OperationalError:
+        pass
     
     # Cooldown Ledger Table (Feature 1)
     cursor.execute("""
@@ -181,7 +187,7 @@ def init_db():
     default_settings = [
         ('ai_fallback_enabled', '0'),
         ('ai_provider', 'gemini'),
-        ('ai_model_name', 'gemini-2.5-flash'),
+        ('ai_model_name', 'gemini-3.5-flash-lite'),
         ('ai_model_last_verified', ''),
         ('ai_api_key_ref', 'nexus_ai_key'),
         ('ai_api_key_ref_2', 'nexus_ai_key_2'),
@@ -204,7 +210,6 @@ def init_db():
         ('human_takeover_minutes', '5'),
         ('ai_master_enabled', '0'),
         ('ai_operating_mode', 'hybrid'),
-        ('ai_voice_enabled', '1'),
         ('ai_slot_1_enabled', '1'),
         ('ai_slot_2_enabled', '1'),
         ('ai_slot_3_enabled', '1'),
@@ -226,9 +231,8 @@ def init_db():
     # Initialize fast in-memory cache for excluded numbers
     reload_excluded_numbers_cache()
 
-    # Fresh session startup: clear all old queue items, send logs, and dedup so app starts clean
+    # Recover dangling queue states cleanly without wiping daily send counts
     reset_session_queue_on_startup()
-    sync_session_folders_to_db()
     purge_contaminated_conversation_history()
 
 def purge_contaminated_conversation_history():
@@ -280,9 +284,10 @@ def cleanup_stale_records():
 
 def reset_session_queue_on_startup():
     """
-    Clears all past queue items, message dedup hashes, and send logs so that
-    the software always starts with 0 messages queued and a clean activity log.
-    Prevents backlog processing or hanging upon launching.
+    Clears past inbound queue items and message dedup hashes so that
+    the software starts with 0 stale messages queued, while retaining recent
+    send_log rows (pruning only >2 days old) so per-account daily rate caps
+    remain accurate across restarts.
     Also auto-cleans stale context history, cooldowns, and takeover records.
     """
     cleanup_stale_records()
@@ -290,7 +295,7 @@ def reset_session_queue_on_startup():
     cursor = conn.cursor()
     cursor.execute("DELETE FROM inbound_queue;")
     cursor.execute("DELETE FROM message_dedup;")
-    cursor.execute("DELETE FROM send_log;")
+    cursor.execute("DELETE FROM send_log WHERE datetime(sent_at) < datetime('now', '-2 days', 'localtime');")
     conn.commit()
     conn.close()
 
@@ -732,36 +737,43 @@ def get_all_rules() -> List[Dict[str, Any]]:
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM automated_rules ORDER BY id DESC;")
     rules = [dict(row) for row in cursor.fetchall()]
-    
+
+    cursor.execute("SELECT * FROM rule_attachments ORDER BY id ASC;")
+    att_by_rule: Dict[int, List[Dict[str, Any]]] = {}
+    for att_row in cursor.fetchall():
+        att = dict(att_row)
+        att_by_rule.setdefault(att['rule_id'], []).append(att)
+
     for rule in rules:
         if not rule.get('account_target'):
             rule['account_target'] = 'ALL'
-        cursor.execute("SELECT * FROM rule_attachments WHERE rule_id = ?;", (rule['id'],))
-        rule['attachments'] = [dict(att) for att in cursor.fetchall()]
-        
+        rule['attachments'] = att_by_rule.get(rule['id'], [])
+
     conn.close()
     return rules
 
 def add_rule(name: str, operator: str, keyword: str, response: str, is_enabled: int = 1, attachments: Optional[List[Dict[str, str]]] = None, account_target: str = 'ALL') -> int:
     conn = get_db_connection()
-    cursor = conn.cursor()
-    target = account_target if account_target and account_target.strip() else 'ALL'
-    cursor.execute(
-        "INSERT INTO automated_rules (rule_name, matching_operator, keyword_payload, response_message, is_enabled, account_target) VALUES (?, ?, ?, ?, ?, ?);",
-        (name, operator, keyword, response, is_enabled, target)
-    )
-    rule_id = cursor.lastrowid
-    
-    if attachments:
-        for att in attachments:
-            cursor.execute(
-                "INSERT INTO rule_attachments (rule_id, file_name, local_file_path, mime_type, media_caption) VALUES (?, ?, ?, ?, ?);",
-                (rule_id, att['file_name'], att['local_file_path'], att['mime_type'], att.get('media_caption', ''))
-            )
-            
-    conn.commit()
-    conn.close()
-    return rule_id
+    try:
+        cursor = conn.cursor()
+        target = account_target if account_target and account_target.strip() else 'ALL'
+        cursor.execute(
+            "INSERT INTO automated_rules (rule_name, matching_operator, keyword_payload, response_message, is_enabled, account_target) VALUES (?, ?, ?, ?, ?, ?);",
+            (name, operator, keyword, response, is_enabled, target)
+        )
+        rule_id = cursor.lastrowid
+
+        if attachments:
+            for att in attachments:
+                cursor.execute(
+                    "INSERT INTO rule_attachments (rule_id, file_name, local_file_path, mime_type, media_caption) VALUES (?, ?, ?, ?, ?);",
+                    (rule_id, att['file_name'], att['local_file_path'], att['mime_type'], att.get('media_caption', ''))
+                )
+
+        conn.commit()
+        return rule_id
+    finally:
+        conn.close()
 
 def update_rule(rule_id: int, name: str, operator: str, keyword: str, response: str, is_enabled: int, attachments: Optional[List[Dict[str, str]]] = None, account_target: str = 'ALL'):
     conn = get_db_connection()
@@ -798,17 +810,26 @@ def toggle_rule(rule_id: int, is_enabled: int):
     conn.close()
 
 # --- Send Log & Rate Governor Operations ---
-def record_send(chat_id: str):
+def record_send(chat_id: str, session_name: Optional[str] = "default"):
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("INSERT INTO send_log (chat_id) VALUES (?);", (chat_id,))
+    cursor.execute(
+        "INSERT INTO send_log (chat_id, session_name) VALUES (?, ?);",
+        (chat_id, session_name or "default")
+    )
     conn.commit()
     conn.close()
 
-def get_today_send_count() -> int:
+def get_today_send_count(session_name: Optional[str] = None) -> int:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as cnt FROM send_log WHERE date(sent_at) = date('now', 'localtime');")
+    if session_name:
+        cursor.execute(
+            "SELECT COUNT(*) as cnt FROM send_log WHERE date(sent_at) = date('now', 'localtime') AND COALESCE(session_name, 'default') = ?;",
+            (session_name,)
+        )
+    else:
+        cursor.execute("SELECT COUNT(*) as cnt FROM send_log WHERE date(sent_at) = date('now', 'localtime');")
     row = cursor.fetchone()
     conn.close()
     return row['cnt'] if row else 0
