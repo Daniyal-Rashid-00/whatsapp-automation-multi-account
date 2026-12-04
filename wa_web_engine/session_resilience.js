@@ -875,6 +875,7 @@ function getChromeLaunchArgs() {
 function createPuppeteerClientOptions({ userDataDir } = {}) {
   const opts = {
     headless: false,
+    defaultViewport: null,
     protocolTimeout: CLIENT_PROTOCOL_TIMEOUT_MS,
     ignoreDefaultArgs: [...IGNORED_PUPPETEER_DEFAULT_ARGS],
     args: getChromeLaunchArgs(),

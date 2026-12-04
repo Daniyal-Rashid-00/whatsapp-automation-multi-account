@@ -218,10 +218,6 @@ class MainWindow(QMainWindow):
                 self.queue_processor.stop()
             except Exception:
                 pass
-        try:
-            db.clear_activity_logs()
-        except Exception:
-            pass
         w_url = db.get_setting("waha_url", "http://localhost:3000").rstrip("/")
         try:
             port = urlparse(w_url).port or 3000

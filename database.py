@@ -284,18 +284,17 @@ def cleanup_stale_records():
 
 def reset_session_queue_on_startup():
     """
-    Clears past inbound queue items and message dedup hashes so that
-    the software starts with 0 stale messages queued, while retaining recent
-    send_log rows (pruning only >2 days old) so per-account daily rate caps
-    remain accurate across restarts.
-    Also auto-cleans stale context history, cooldowns, and takeover records.
+    Clears stale pending/uncompleted inbound queue items on startup while retaining recent
+    'done' history (2 days), recent message_dedup hashes (2 days, preventing duplicate
+    replies across quick restarts inside the 5-min cutoff), and send_log rows (7 days)
+    so per-account daily rate caps remain accurate across restarts.
     """
     cleanup_stale_records()
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM inbound_queue;")
-    cursor.execute("DELETE FROM message_dedup;")
-    cursor.execute("DELETE FROM send_log WHERE datetime(sent_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM inbound_queue WHERE status != 'done' OR datetime(received_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM message_dedup WHERE datetime(first_seen_at) < datetime('now', '-2 days', 'localtime');")
+    cursor.execute("DELETE FROM send_log WHERE datetime(sent_at) < datetime('now', '-7 days', 'localtime');")
     conn.commit()
     conn.close()
 
@@ -624,18 +623,26 @@ def get_setting(key: str, default: str = "") -> str:
     return row['setting_val'] if row else default
 
 def set_setting(key: str, val: str):
+    global _ignored_numbers_enabled
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("INSERT INTO system_settings (setting_key, setting_val) VALUES (?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_val = ?;", (key, val, val))
     conn.commit()
     conn.close()
+    if key == "ignored_numbers_enabled":
+        with _excluded_lock:
+            _ignored_numbers_enabled = (str(val) == "1")
 
 def delete_setting(key: str):
+    global _ignored_numbers_enabled
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM system_settings WHERE setting_key = ?;", (key,))
     conn.commit()
     conn.close()
+    if key == "ignored_numbers_enabled":
+        with _excluded_lock:
+            _ignored_numbers_enabled = True
 
 def get_all_settings() -> Dict[str, str]:
     conn = get_db_connection()
@@ -1023,6 +1030,7 @@ def is_human_takeover_active(chat_id: str) -> bool:
 _excluded_lock = threading.Lock()
 _excluded_cache: Dict[str, set] = {}
 _lid_to_phone_map: Dict[str, str] = {}
+_ignored_numbers_enabled: bool = True
 
 def normalize_phone_number(phone: str) -> str:
     """
@@ -1072,8 +1080,8 @@ def get_phone_for_lid(lid: str) -> Optional[str]:
         return _lid_to_phone_map.get(lid_digits)
 
 def reload_excluded_numbers_cache():
-    """Reloads the in-memory cache of excluded numbers and LID mappings from DB for O(1) matching."""
-    global _excluded_cache, _lid_to_phone_map
+    """Reloads the in-memory cache of excluded numbers, toggle flag, and LID mappings from DB for O(1) matching."""
+    global _excluded_cache, _lid_to_phone_map, _ignored_numbers_enabled
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -1097,11 +1105,21 @@ def reload_excluded_numbers_cache():
         except Exception:
             pass
 
+        enabled_flag = True
+        try:
+            cursor.execute("SELECT setting_val FROM system_settings WHERE setting_key = 'ignored_numbers_enabled';")
+            srow = cursor.fetchone()
+            if srow is not None:
+                enabled_flag = (str(srow["setting_val"]) == "1")
+        except Exception:
+            pass
+
         conn.close()
 
         with _excluded_lock:
             _excluded_cache = new_cache
             _lid_to_phone_map = new_lid_map
+            _ignored_numbers_enabled = enabled_flag
     except Exception:
         pass
 
@@ -1176,19 +1194,19 @@ def get_ignored_labels_config() -> Tuple[bool, List[str]]:
 
 def is_number_excluded(sender_chat_id: str, session_name: str = "default") -> bool:
     """
-    Sub-millisecond (0.001 ms) in-memory check to verify if sender is in the exclusion list.
+    Sub-millisecond (0.001 ms) zero-SQLite in-memory check to verify if sender is in the exclusion list.
     Checks direct normalized digits (phone or LID) AND resolves known LID to phone mappings.
     Returns True if sender is excluded globally ('ALL') or for this specific session_name.
     """
     try:
-        if get_setting("ignored_numbers_enabled", "1") != "1":
-            return False
-
         digits = normalize_phone_number(sender_chat_id)
         if not digits:
             return False
 
         with _excluded_lock:
+            if not _ignored_numbers_enabled:
+                return False
+
             # 1. Direct match on normalized digits (phone or LID)
             targets = _excluded_cache.get(digits)
             if targets and ("ALL" in targets or session_name in targets):

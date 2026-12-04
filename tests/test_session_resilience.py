@@ -275,6 +275,7 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
           const remaining = fs.readdirSync(cacheDir).sort();
 
           console.log(JSON.stringify({{
+            defaultViewport: popts.defaultViewport,
             protocolTimeout: popts.protocolTimeout,
             ignoreDefaultArgs: popts.ignoreDefaultArgs,
             args: popts.args,
@@ -290,6 +291,7 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
         }})();
         """
     )
+    assert res["defaultViewport"] is None
     assert res["protocolTimeout"] == 420000
     assert "--enable-automation" in res["ignoreDefaultArgs"]
     assert "--disable-hang-monitor" in res["ignoreDefaultArgs"]
@@ -319,6 +321,11 @@ def test_node_chrome_config_storage_persist_and_cache_prune(tmp_path):
     assert "webVersionCache:" in server_src
     assert "type: 'local'" in server_src
     assert "shouldRunPreLaunchColdBackup" in server_src
+    assert "app.listen(PORT, '127.0.0.1'" in server_src
+    assert "WAHA_ALLOW_LOCAL_FILEPATH === '1'" in server_src
+    assert "stack: err.stack" not in server_src
+    assert "validateAndRepairSessionProfile(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName" in server_src
+    assert "enabledSessionsFilter.has(sessionName)" in server_src
     assert "new ResilientLocalAuth" in server_src
     assert "gracefulShutdownEngine" in server_src
     assert "'Local State'" in resilience_src

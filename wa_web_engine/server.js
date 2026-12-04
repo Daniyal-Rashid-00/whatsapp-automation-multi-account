@@ -32,7 +32,14 @@ const ENGINE_BOOT_TIMESTAMP_SEC = Math.floor(Date.now() / 1000);
 const ENGINE_LAUNCH_CUTOFF_SEC = ENGINE_BOOT_TIMESTAMP_SEC - 300;
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)) {
+      return cb(null, true);
+    }
+    return cb(null, false);
+  },
+}));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -647,6 +654,10 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       safeReleaseSlot();
       if (sessionObj.readyClient === client) {
         sessionObj.status = 'WORKING';
+        if (sessionObj.pendingLabelResync) {
+          sessionObj.pendingLabelResync = false;
+          syncSessionIgnoredLabels(sessionObj, sessionName, true).catch(() => {});
+        }
         return;
       }
       sessionObj.readyClient = client;
@@ -736,18 +747,22 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       if (reason === 'LOGOUT') {
         if (!isExplicitLogout && !sessionObj.recoveryAttempted) {
           sessionObj.recoveryAttempted = true;
-          console.warn(`🛡️ [${sessionName}] Unexpected LOGOUT detected — attempting 1-shot cold A/B backup recovery...`);
+          console.warn(`🛡️ [${sessionName}] Unexpected LOGOUT detected — verifying IndexedDB & attempting clean recovery before any rollback...`);
           sessionObj.reconnectTimer = setTimeout(async () => {
             sessionObj.reconnectTimer = null;
             if (isShuttingDown || sessionObj.status !== 'STOPPED') return;
             try { await client.destroy(); } catch (_) {}
             await new Promise((r) => setTimeout(r, 600));
-            const rest = await restoreFromColdBackup(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, SESSIONS_QUARANTINE_DIR);
-            if (rest.restored) {
-              console.log(`🔄 [${sessionName}] Cold A/B backup restored cleanly, relaunching session...`);
+            await cleanStaleProfileLocks(sessionDataDir);
+            const diag = await validateAndRepairSessionProfile(sessionDataDir, SESSIONS_BACKUP_DIR, sessionName, {
+              quarantineBaseDir: SESSIONS_QUARANTINE_DIR,
+              forceRollbackIfBackupExists: false,
+            });
+            if (diag.healthy) {
+              console.log(`🔄 [${sessionName}] Profile ready (${diag.action}) — attempting 1 clean relaunch...`);
               startWWebSession(sessionName, false).catch(() => {});
             } else {
-              console.warn(`⚠️ [${sessionName}] No valid cold backup available for recovery; preserved profile on disk.`);
+              console.warn(`⚠️ [${sessionName}] Session unhealthy after unexpected LOGOUT (${diag.action}); preserved profile on disk.`);
               sendWebhookPayload({
                 event: 'session.status',
                 session: sessionName,
@@ -782,7 +797,7 @@ async function startWWebSession(sessionName = 'default', forceNew = false) {
       console.log(`🔄 [${sessionName}] Reconnect attempt ${attempt} in ${Math.round(delayMs / 1000)}s...`);
       sessionObj.reconnectTimer = setTimeout(() => {
         sessionObj.reconnectTimer = null;
-        if (!isShuttingDown && sessionObj.status === 'STOPPED') {
+        if (!isShuttingDown && sessionObj.status === 'STOPPED' && (!enabledSessionsFilter || enabledSessionsFilter.has(sessionName))) {
           startWWebSession(sessionName, false).catch(() => {});
         }
       }, delayMs);
@@ -1120,9 +1135,11 @@ app.post('/api/sessions/reload', async (req, res) => {
   }
   try {
     console.log(`♻️ Reloading WhatsApp Web tab for session [${sessionName}] to free in-page JS heap...`);
+    sessionObj.pendingLabelResync = true;
     await sessionObj.client.pupPage.reload({ waitUntil: 'domcontentloaded' });
     setTimeout(() => {
-      if (sessionObj && sessionObj.client && sessionObj.status === 'WORKING') {
+      if (sessionObj && sessionObj.client && sessionObj.status === 'WORKING' && sessionObj.pendingLabelResync) {
+        sessionObj.pendingLabelResync = false;
         syncSessionIgnoredLabels(sessionObj, sessionName, true).catch(() => {});
       }
     }, 5000);
@@ -1280,7 +1297,7 @@ app.post('/api/sendFile', async (req, res) => {
     if (file && file.data) {
       const mimetype = file.mimetype || 'application/octet-stream';
       media = new MessageMedia(mimetype, file.data, filename || file.filename || 'file');
-    } else if (targetPath && fs.existsSync(targetPath)) {
+    } else if (process.env.WAHA_ALLOW_LOCAL_FILEPATH === '1' && targetPath && fs.existsSync(targetPath)) {
       media = MessageMedia.fromFilePath(targetPath);
       if (filename) media.filename = filename;
     }
@@ -1320,8 +1337,8 @@ app.post('/api/sendFile', async (req, res) => {
 
     res.status(400).json({ error: 'File path or data not found' });
   } catch (err) {
-    console.error('❌ Error sending file:', err.message, err.stack);
-    res.status(500).json({ error: err.message, stack: err.stack });
+    console.error('❌ Error sending file:', err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1940,8 +1957,8 @@ app.post('/api/shutdown', async (req, res) => {
 });
 
 // Start Express Server & Auto-Restore Allowed Saved Sessions (when not already driven by Python host)
-app.listen(PORT, async () => {
-  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://localhost:${PORT}`);
+app.listen(PORT, '127.0.0.1', async () => {
+  console.log(`🚀 CyberSolu WhatsApp Web Engine (whatsapp-web.js) running on http://127.0.0.1:${PORT}`);
   pruneWwebjsCache(WWEB_CACHE_DIR, 5).catch(() => {});
 
   // Wait briefly so Python host (main.py) can orchestrate enabled accounts without race

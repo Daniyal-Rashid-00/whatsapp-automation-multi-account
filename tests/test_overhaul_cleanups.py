@@ -209,3 +209,48 @@ def test_ui_accounts_reload_imports_and_ai_model_not_overwritten():
         acc_page.close()
         acc_page.deleteLater()
     app.processEvents()
+
+
+def test_startup_preserves_recent_dedup_and_ignored_numbers_ram_cache():
+    assert database.is_message_duplicate("dedup-keep-1") is False
+    assert database.is_message_duplicate("dedup-keep-1") is True
+    database.reset_session_queue_on_startup()
+    # Recent dedup entries must survive restart to avoid duplicate replies in the 5-min cutoff window
+    assert database.is_message_duplicate("dedup-keep-1") is True
+
+    ok, _ = database.add_excluded_number("03001112233", "Test Blocked")
+    assert ok is True
+    assert database.is_number_excluded("923001112233@c.us") is True
+
+    database.set_setting("ignored_numbers_enabled", "0")
+    assert database.is_number_excluded("923001112233@c.us") is False
+
+    database.set_setting("ignored_numbers_enabled", "1")
+    assert database.is_number_excluded("923001112233@c.us") is True
+
+
+def test_vault_dpapi_fallback_and_exit_preserves_send_log(monkeypatch):
+    import os
+    from pathlib import Path
+    import vault
+
+    monkeypatch.setattr(vault, "KEYRING_AVAILABLE", False)
+    vault._FALLBACK_VAULT.clear()
+
+    ref = "test_dpapi_secret"
+    secret = "my-super-secret-token-123"
+    assert vault.store_secret(ref, secret) is True
+
+    raw_db = database.get_setting(f"vault_{ref}", "")
+    if os.name == "nt":
+        assert raw_db.startswith("dpapi:")
+        assert secret not in raw_db
+
+    vault._FALLBACK_VAULT.clear()
+    assert vault.retrieve_secret(ref) == secret
+    assert vault.delete_secret(ref) is True
+    assert database.get_setting(f"vault_{ref}", "") == ""
+
+    main_win_src = (Path(__file__).resolve().parents[1] / "main_window.py").read_text(encoding="utf-8")
+    close_section = main_win_src.split("def closeEvent(self, event):", 1)[1]
+    assert "clear_activity_logs" not in close_section
